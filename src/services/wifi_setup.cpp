@@ -65,6 +65,7 @@ constexpr wifi_power_t kWifiTxPowerClient = WIFI_POWER_19_5dBm;
 bool s_force_config_portal = false;
 WiFiManager s_wm;
 bool s_wm_configured = false;
+volatile bool s_portal_active = false;
 
 void ensureWifiManager();
 void startLanWebPortal();
@@ -277,7 +278,7 @@ void stopLanWebPortal() {
 
 void prepareSta() {
   WiFi.mode(WIFI_STA);
-  applyTxPower(true);
+  applyTxPower(s_portal_active);
   WiFi.setSleep(WIFI_PS_NONE);
   WiFi.setAutoReconnect(true);
 }
@@ -373,6 +374,7 @@ bool openConfigPortal() {
   delay(50);
   statusScreenPortal();
   s_wm.setConfigPortalBlocking(false);
+  s_portal_active = true;
   s_wm.startConfigPortal(config::kPortalApName);
   while (s_wm.getConfigPortalActive()) {
     bootButtonPollLongPress();
@@ -381,6 +383,7 @@ bool openConfigPortal() {
     }
     delay(10);
   }
+  s_portal_active = false;
   return wifiLinkUp();
 }
 
