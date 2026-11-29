@@ -273,8 +273,8 @@ void stopLanWebPortal() {
 }
 
 void prepareSta() {
-  applyTxPower();
   WiFi.mode(WIFI_STA);
+  applyTxPower();
   WiFi.setSleep(WIFI_PS_NONE);
   WiFi.setAutoReconnect(true);
 }
