@@ -59,9 +59,13 @@ namespace {
 constexpr char kWifiPrefsNamespace[] = "wifi";
 constexpr char kPrefsForcePortalKey[] = "portal";
 
+constexpr wifi_power_t kWifiTxPowerPortal = WIFI_POWER_8_5dBm;
+constexpr wifi_power_t kWifiTxPowerClient = WIFI_POWER_19_5dBm;
+
 bool s_force_config_portal = false;
 WiFiManager s_wm;
 bool s_wm_configured = false;
+volatile bool s_portal_active = false;
 
 void ensureWifiManager();
 void startLanWebPortal();
@@ -197,8 +201,20 @@ void resetWifiCredentials() {
   Serial.println("WiFi credentials, location, and units cleared");
 }
 
+void applyTxPower(bool portalActive) {
+  const wifi_power_t power =
+      portalActive ? kWifiTxPowerPortal : kWifiTxPowerClient;
+  if (!WiFi.setTxPower(power)) {
+    Serial.println("WiFi TX power: setTxPower failed (WiFi not started?)");
+    return;
+  }
+  const int raw = WiFi.getTxPower();
+  Serial.printf("WiFi TX power: %.1f dBm (%d in 0.25 dBm units)\n", raw * 0.25,
+                raw);
+}
+
 void onConfigPortalApStarted(WiFiManager*) {
-  WiFi.setTxPower(WIFI_POWER_8_5dBm);
+  applyTxPower(true);
   statusScreenPortal();
 #ifdef WM_MDNS
   if (MDNS.begin(config::kPortalHostname)) {
@@ -261,8 +277,8 @@ void stopLanWebPortal() {
 }
 
 void prepareSta() {
-  WiFi.setTxPower(WIFI_POWER_8_5dBm);
   WiFi.mode(WIFI_STA);
+  applyTxPower(s_portal_active);
   WiFi.setSleep(WIFI_PS_NONE);
   WiFi.setAutoReconnect(true);
 }
@@ -358,14 +374,17 @@ bool openConfigPortal() {
   delay(50);
   statusScreenPortal();
   s_wm.setConfigPortalBlocking(false);
+  s_portal_active = true;
   s_wm.startConfigPortal(config::kPortalApName);
   while (s_wm.getConfigPortalActive()) {
     bootButtonPollLongPress();
     if (s_wm.process()) {
-      return true;
+      break;
     }
     delay(10);
   }
+  s_portal_active = false;
+  applyTxPower(s_portal_active);
   return wifiLinkUp();
 }
 
