@@ -199,8 +199,18 @@ void resetWifiCredentials() {
   Serial.println("WiFi credentials, location, and units cleared");
 }
 
+void applyTxPower() {
+  if (!WiFi.setTxPower(kWifiTxPowerPortal)) {
+    Serial.println("WiFi TX power: setTxPower failed (WiFi not started?)");
+    return;
+  }
+  const int raw = WiFi.getTxPower();
+  Serial.printf("WiFi TX power: %.1f dBm (%d in 0.25 dBm units)\n", raw * 0.25,
+                raw);
+}
+
 void onConfigPortalApStarted(WiFiManager*) {
-  WiFi.setTxPower(kWifiTxPowerPortal);
+  applyTxPower();
   statusScreenPortal();
 #ifdef WM_MDNS
   if (MDNS.begin(config::kPortalHostname)) {
@@ -263,7 +273,7 @@ void stopLanWebPortal() {
 }
 
 void prepareSta() {
-  WiFi.setTxPower(kWifiTxPowerPortal);
+  applyTxPower();
   WiFi.mode(WIFI_STA);
   WiFi.setSleep(WIFI_PS_NONE);
   WiFi.setAutoReconnect(true);
