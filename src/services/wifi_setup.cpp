@@ -377,7 +377,7 @@ bool openConfigPortal() {
   while (s_wm.getConfigPortalActive()) {
     bootButtonPollLongPress();
     if (s_wm.process()) {
-      return true;
+      break;
     }
     delay(10);
   }
