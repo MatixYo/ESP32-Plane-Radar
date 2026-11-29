@@ -59,6 +59,8 @@ namespace {
 constexpr char kWifiPrefsNamespace[] = "wifi";
 constexpr char kPrefsForcePortalKey[] = "portal";
 
+constexpr wifi_power_t kWifiTxPowerPortal = WIFI_POWER_8_5dBm;
+
 bool s_force_config_portal = false;
 WiFiManager s_wm;
 bool s_wm_configured = false;
@@ -198,7 +200,7 @@ void resetWifiCredentials() {
 }
 
 void onConfigPortalApStarted(WiFiManager*) {
-  WiFi.setTxPower(WIFI_POWER_8_5dBm);
+  WiFi.setTxPower(kWifiTxPowerPortal);
   statusScreenPortal();
 #ifdef WM_MDNS
   if (MDNS.begin(config::kPortalHostname)) {
@@ -261,7 +263,7 @@ void stopLanWebPortal() {
 }
 
 void prepareSta() {
-  WiFi.setTxPower(WIFI_POWER_8_5dBm);
+  WiFi.setTxPower(kWifiTxPowerPortal);
   WiFi.mode(WIFI_STA);
   WiFi.setSleep(WIFI_PS_NONE);
   WiFi.setAutoReconnect(true);
