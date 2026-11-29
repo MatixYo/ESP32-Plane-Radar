@@ -384,6 +384,7 @@ bool openConfigPortal() {
     delay(10);
   }
   s_portal_active = false;
+  applyTxPower(s_portal_active);
   return wifiLinkUp();
 }
 
