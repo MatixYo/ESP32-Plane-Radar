@@ -3,5 +3,8 @@
 nvs,      data, nvs,     0x9000,  0x5000,
 otadata,  data, ota,     0xe000,  0x2000,
 app0,     app,  ota_0,   0x10000, 0x300000,
-spiffs,   data, spiffs,  0x310000,0xE0000,
+# Saved networks. Keep it here: a merged image flashed at 0x0 overwrites nvs but ends
+# before this offset.
+settings, data, nvs,     0x310000,0x10000,
+spiffs,   data, spiffs,  0x320000,0xD0000,
 coredump, data, coredump,0x3F0000,0x10000,

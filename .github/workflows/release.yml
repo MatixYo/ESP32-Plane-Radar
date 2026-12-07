@@ -49,6 +49,9 @@ jobs:
           fi
           mkdir -p dist
           cp .pio/build/supermini/firmware-merged.bin "dist/plane-radar-${VERSION}.bin"
+          # App only, flashed at 0x10000: upgrades without touching any settings.
+          cp .pio/build/supermini/firmware.bin "dist/plane-radar-${VERSION}-update.bin"
+          sha256sum "dist/plane-radar-${VERSION}-update.bin" > "dist/plane-radar-${VERSION}-update.bin.sha256"
           sha256sum "dist/plane-radar-${VERSION}.bin" > "dist/plane-radar-${VERSION}.bin.sha256"
           echo "version=${VERSION}" >> "$GITHUB_ENV"
 

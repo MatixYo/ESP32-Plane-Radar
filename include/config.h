@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 
 #include <driver/gpio.h>
@@ -13,9 +14,20 @@ constexpr char kPortalIp[] = "192.168.4.1";
 constexpr char kPortalHostname[] = "plane-radar";
 constexpr char kPortalHostUrl[] = "plane-radar.local";
 
-/** Per-attempt STA connect wait (ms); retried kWifiConnectAttempts times. */
+/** Saved networks, each with its own radar location; the least recently used one
+ *  is dropped when a new one does not fit. */
+constexpr size_t kMaxSavedNetworks = 8;
+
+/** Longest STA connect wait per network (ms). Saved networks are scanned for and
+ *  tried until kWifiConnectAttempts times this has passed. */
 constexpr unsigned long kWifiConnectAttemptMs = 15000;
 constexpr uint8_t kWifiConnectAttempts = 3;
+constexpr unsigned long kWifiScanTimeoutMs = 10000;
+/** Failed searches for one network before trying the next. Hidden networks often
+ *  need more than one. */
+constexpr uint8_t kWifiMaxApMisses = 3;
+/** Connect tries, kWifiConnectAttemptMs each, for a network entered in the portal. */
+constexpr uint8_t kWifiPortalConnectTries = 2;
 constexpr unsigned long kWifiPortalTimeoutSec = 0;  // 0 = no timeout while configuring
 constexpr unsigned long kWifiConnectingFrameMs = 50;
 /** Wait after disconnect before reconnecting (avoids portal on brief drops). */

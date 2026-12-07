@@ -64,18 +64,26 @@ double lat() { return s_lat; }
 
 double lon() { return s_lon; }
 
-bool saveFromStrings(const char* lat_str, const char* lon_str) {
-  double lat = 0.0;
-  double lon = 0.0;
-  if (!parseCoord(lat_str, &lat) || !parseCoord(lon_str, &lon)) {
+bool parse(const char* lat_str, const char* lon_str, double* lat, double* lon) {
+  double parsed_lat = 0.0;
+  double parsed_lon = 0.0;
+  if (!parseCoord(lat_str, &parsed_lat) || !parseCoord(lon_str, &parsed_lon)) {
     return false;
   }
-  if (!validLatLon(lat, lon)) {
+  if (!validLatLon(parsed_lat, parsed_lon)) {
     return false;
+  }
+  *lat = parsed_lat;
+  *lon = parsed_lon;
+  return true;
+}
+
+void set(double lat, double lon) {
+  if (lat == s_lat && lon == s_lon) {
+    return;
   }
   persist(lat, lon);
-  Serial.printf("Radar location saved: %.6f, %.6f\n", lat, lon);
-  return true;
+  Serial.printf("Radar location: %.6f, %.6f\n", lat, lon);
 }
 
 void clear() {

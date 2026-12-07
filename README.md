@@ -11,14 +11,14 @@ Firmware for an **ESP32-C3 Super Mini** and a **1.28″ round GC9A01** display (
 1. **Wi‑Fi setup** (if needed) — captive portal on AP **`PlaneRadar-Setup`**
 2. **Radar** — live aircraft from [adsb.fi](https://opendata.adsb.fi/) on a sonar-style grid
 
-After Wi‑Fi is saved, the device reconnects automatically; the radar runs in the main loop with periodic ADS-B updates (~5 s).
+After Wi‑Fi is saved, the device reconnects automatically. It remembers up to 8 networks, each with its own radar location (see [Saved networks](#saved-networks)). The radar runs in the main loop with periodic ADS-B updates (~5 s).
 
 ## Controls (BOOT, GPIO 9, active LOW)
 
 | Action | Effect |
 |--------|--------|
 | **Short tap** | Cycle range preset (5 → 10 → 15 → 25 km); saved to flash |
-| **Hold 3 s** | Clear Wi‑Fi, location, and units; reboot into setup portal |
+| **Hold 3 s** | Clear all saved Wi‑Fi networks, their locations, and units; reboot into setup portal |
 
 During setup you can also hold BOOT at power-on to force a credential reset (same as the long press).
 
@@ -28,7 +28,7 @@ During setup you can also hold BOOT at power-on to force a credential reset (sam
 
 1. Connect to **`PlaneRadar-Setup`**
 2. Open **`http://plane-radar.local`** (preferred) or **`http://192.168.4.1`** — both are shown on the yellow setup screen; captive portal may open automatically
-3. Set home Wi‑Fi, then save
+3. Set home Wi‑Fi and its latitude / longitude, then save
 
 **Reconfigure anytime** (after the device is on your network):
 
@@ -41,11 +41,41 @@ The same portal runs on the setup AP and on the device’s LAN IP while connecte
 
 | Field | Purpose |
 |-------|---------|
-| **Latitude / Longitude** | Radar center and ADS-B query position (defaults in `config.h` until set) |
+| **Latitude / Longitude** | Radar center and ADS-B query position for the network in the form, or for the current network if the SSID is empty (defaults in `config.h` until set) |
 | **Display distances in miles** | Ring scale label in **mi** instead of **km** (e.g. `6mi` vs `10km`) |
 | **Show airport runways** | Major-airport runway overlay on the radar (off to hide) |
 
 After a reset, the device reboots and shows the setup screen immediately (no “Connecting” loop on stale credentials).
+
+### Saved networks
+
+Up to 8 networks (`kMaxSavedNetworks`) are stored, each with its own latitude / longitude. Connecting to one moves the radar to its location.
+
+- **Join and save** — **Configure WiFi** in the portal. The network is saved once it connects, so a mistyped password does not replace a working network
+- **Manage** — **Saved networks** in the portal menu (`/networks`): change a location, forget a network, or add one that is not in range yet
+- **Hidden networks** — type the SSID exactly (case-sensitive) in **Configure WiFi** or **Saved networks**; joining can take a few seconds longer
+- **Full list** — saving another network drops the least recently used one
+- **Updating from older firmware** — the existing network and location are imported on first boot
+
+At boot, and after losing the connection:
+
+```mermaid
+flowchart TD
+  A[Scan] --> B[Try saved networks in range,<br/>strongest first]
+  B -->|connected| R[Use that network's location,<br/>show radar]
+  B -->|none| C[Try the others, most recently used first<br/>they may be hidden: search up to 3 times each]
+  C -->|connected| R
+  C -->|none| D{Scanned twice and<br/>45 s passed?}
+  D -->|no| A
+  D -->|yes, at boot| P[Open setup portal]
+  D -->|yes, connection lost| W[Wait, then retry] --> A
+```
+
+The device stays on its network while the connection holds; it does not roam to a stronger saved one. Passwords are stored unencrypted in NVS and are never shown in the portal.
+
+The portal has no login: anyone on the same network, or near the setup AP while it is open, can see the saved network names and their locations. The **Saved networks** page opens only by IP address or `plane-radar.local`.
+
+On the setup AP the latitude / longitude fields start empty. Leaving them empty keeps the location of a saved network; a new network gets the `config.h` default.
 
 ## Radar display
 
@@ -96,6 +126,7 @@ Edit **`include/config.h`** for hardware and behavior:
 | Area | Keys / notes |
 |------|----------------|
 | Portal | `kPortalApName`, `kPortalIp`, `kPortalHostname` / `kPortalHostUrl` (mDNS; needs `-DWM_MDNS` in `platformio.ini`) |
+| Saved networks | `kMaxSavedNetworks` |
 | Wi‑Fi timing | connect attempts, reconnect grace, portal timeout (`0` = no timeout) |
 | BOOT | `kBootPin`, `kBootResetHoldMs`, `kBootTapMinMs` |
 | Display SPI | pins, `kDisplayInvert`, `kDisplayRgbOrder`, `kDisplaySpiWriteHz` |
@@ -123,6 +154,8 @@ include/
     status_screens.h
   services/
     wifi_setup.h
+    wifi_networks.h        — saved networks and their locations (NVS)
+    wifi_networks_page.h   — portal page to manage them
     radar_location.h
     adsb_client.h
 data/
@@ -186,12 +219,23 @@ pio run -t merge -e supermini
 
 Put the board in download mode (hold **BOOT**, tap **RESET**), then flash with Chrome/Edge over USB.
 
+### Upgrading without losing settings
+
+| Method | Saved networks and locations | Range, units, runways |
+|--------|------------------------------|-----------------------|
+| `pio run -t upload` | Kept | Kept |
+| App only: `firmware.bin` / release `-update.bin` at **0x10000** | Kept | Kept |
+| Merged image at **0x0** | Kept if the installed firmware already has the `settings` partition | Reset |
+| Any method with **Erase flash** | Erased | Erased |
+
+Saved networks live in the `settings` partition, beyond the end of the merged image. Firmware without that partition keeps them in `nvs`, which a merged image overwrites: upgrade it once with one of the first two methods. `pio run -t upload` also installs the new partition table, and the list moves over on the next boot.
+
 ### CI and releases (GitHub Actions)
 
 | Workflow | When | Output |
 |----------|------|--------|
 | [Build](.github/workflows/build.yml) | Push / PR to `main` | Artifact `plane-radar-supermini` (merged + split `.bin` files, ~90 days) |
-| [Release](.github/workflows/release.yml) | Git tag `v*` (e.g. `v1.0.0`) | GitHub Release asset `plane-radar-v1.0.0.bin` + `.sha256` |
+| [Release](.github/workflows/release.yml) | Git tag `v*` (e.g. `v1.0.0`) | GitHub Release assets `plane-radar-v1.0.0.bin` (merged) and `plane-radar-v1.0.0-update.bin` (app only), each with `.sha256` |
 
 To ship a version users can download:
 
@@ -200,7 +244,7 @@ git tag v1.0.0
 git push origin v1.0.0
 ```
 
-The release workflow builds firmware in CI and attaches the merged image to the release. Download from **Releases** on GitHub, then flash at **0x0** (ESP32-C3, 4 MB).
+The release workflow builds firmware in CI and attaches the merged image to the release. Download from **Releases** on GitHub, then flash at **0x0** for a new device (ESP32-C3, 4 MB), or see [upgrading](#upgrading-without-losing-settings).
 
 ## Dependencies
 

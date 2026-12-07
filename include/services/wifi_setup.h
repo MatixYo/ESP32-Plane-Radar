@@ -1,5 +1,7 @@
 #pragma once
 
+#include <WString.h>
+
 /** True when the next boot should show the setup screen first (after credential reset). */
 bool wifiShowsSetupScreenOnBoot();
 void wifiResetCredentialsAndReboot();
@@ -16,3 +18,6 @@ void bootButtonInit();
 bool bootButtonConsumeTap();
 /** Call each loop iteration; triggers WiFi reset on long hold. */
 void bootButtonPollLongPress();
+
+/** SSID of the current connection, also for hidden networks; empty when offline. */
+String wifiConnectedSsid();

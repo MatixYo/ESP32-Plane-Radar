@@ -9,6 +9,7 @@
 #include "hardware/display.h"
 #include "services/adsb_client.h"
 #include "services/radar_location.h"
+#include "services/wifi_networks.h"
 #include "services/wifi_setup.h"
 #include "ui/radar_display.h"
 #include "ui/radar_range.h"
@@ -78,6 +79,7 @@ void setup() {
     statusScreenPortal();
   }
   services::location::init();
+  services::wifi_networks::init();
   ui::radar::rangeInit();
   services::adsb::init();
 
