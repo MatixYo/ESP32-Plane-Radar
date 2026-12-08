@@ -11,6 +11,7 @@
 #include "hardware/display.h"
 #include "hardware/display_font.h"
 
+
 namespace {
 
 constexpr int kLineGap = 6;
@@ -239,3 +240,4 @@ void statusScreenWifiReset() {
   drawTextBlock(config::kColorYellow, config::kTextOnYellow, lines,
                 sizeof(lines) / sizeof(lines[0]));
 }
+
