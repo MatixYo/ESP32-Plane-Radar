@@ -1,12 +1,21 @@
 #include "services/adsb_client.h"
 
+#include "platform.h"
+
+#if defined(ESP8266)
+#include <ESP8266HTTPClient.h>
+#include <WiFiClientSecureBearSSL.h>
+#else
 #include <HTTPClient.h>
 #include <WiFiClientSecure.h>
+#endif
 
 #include <ArduinoJson.h>
 
+#if PLANE_RADAR_HAS_RTOS
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
+#endif
 
 #include <cstring>
 
@@ -21,26 +30,62 @@ constexpr char kApiBase[] = "https://opendata.adsb.fi/api/v3/lat/";
 constexpr float kKmPerNm = 1.852f;
 constexpr int kConnectTimeoutMs = 5000;  // TLS handshake needs room
 constexpr unsigned long kRequestTimeoutMs = 6000;
+/** HTTPC_ERROR_CONNECTION_REFUSED on ESP32, _FAILED on ESP8266; both -1. */
+constexpr int kHttpErrorConnectFailed = -1;
+
+#if defined(ESP8266)
+using SecureClient = BearSSL::WiFiClientSecure;
+/**
+ * BearSSL's receive buffer must hold the largest TLS record the server sends.
+ * adsb.fi sits behind Cloudflare, which ignores max-fragment-length
+ * negotiation, so in theory that is 16 KB -- too much RAM next to everything
+ * else. In practice Cloudflare's dynamic record sizing keeps records under
+ * ~1.4 KB for responses this small, the largest being the ~2.5 KB certificate
+ * message. Start small; if a record ever overflows (BR_ERR_TOO_LARGE), switch
+ * to the full size for good.
+ */
+constexpr int kTlsRxBufferSmallBytes = 4096 + 325;
+constexpr int kTlsRxBufferFullBytes = 16384 + 325;
+constexpr int kTlsTxBufferBytes = 512;
+bool s_tls_full_rx_buffer = false;
+#else
+using SecureClient = WiFiClientSecure;
+#endif
 
 Aircraft s_aircraft[kMaxAircraft];
 size_t s_aircraft_count = 0;
 unsigned long s_last_update_ms = 0;
 PollFn s_poll_fn = nullptr;
+
+#if PLANE_RADAR_HAS_RTOS
 SemaphoreHandle_t s_mutex = nullptr;
 
-/** Publish parsed aircraft to the shared buffer atomically. */
-void publish(const Aircraft* src, size_t count) {
+void lock() {
   if (s_mutex != nullptr) {
     xSemaphoreTake(s_mutex, portMAX_DELAY);
   }
+}
+
+void unlock() {
+  if (s_mutex != nullptr) {
+    xSemaphoreGive(s_mutex);
+  }
+}
+#else
+// Single-threaded (ESP8266): fetch and render never overlap.
+void lock() {}
+void unlock() {}
+#endif
+
+/** Publish parsed aircraft to the shared buffer atomically. */
+void publish(const Aircraft* src, size_t count) {
+  lock();
   for (size_t i = 0; i < count; ++i) {
     s_aircraft[i] = src[i];
   }
   s_aircraft_count = count;
   s_last_update_ms = millis();  // base time for dead-reckoning
-  if (s_mutex != nullptr) {
-    xSemaphoreGive(s_mutex);
-  }
+  unlock();
 }
 
 void pollNetwork() {
@@ -50,7 +95,9 @@ void pollNetwork() {
 }
 
 int performGetWithPoll(HTTPClient& http) {
+#if !defined(ESP8266)
   http.setConnectTimeout(kConnectTimeoutMs);
+#endif
   const unsigned long deadline = millis() + kRequestTimeoutMs;
   while (millis() < deadline) {
     pollNetwork();
@@ -58,7 +105,7 @@ int performGetWithPoll(HTTPClient& http) {
     if (code > 0) {
       return code;
     }
-    if (code != HTTPC_ERROR_CONNECTION_REFUSED &&
+    if (code != kHttpErrorConnectFailed &&
         code != HTTPC_ERROR_NOT_CONNECTED) {
       return code;
     }
@@ -128,6 +175,89 @@ class PollingSocketSource {
 };
 
 using BodyReader = services::http::BodyFramer<PollingSocketSource>;
+
+/**
+ * BodyReader plus one character of push-back, so the element loop can look at
+ * the next non-space byte and hand it back to the JSON parser.
+ * Implements the read()/readBytes() pair ArduinoJson expects of a reader.
+ */
+class ElementReader {
+ public:
+  explicit ElementReader(BodyReader& body) : body_(&body) {}
+
+  int read() {
+    if (pending_ >= 0) {
+      const int c = pending_;
+      pending_ = -1;
+      return c;
+    }
+    return body_->read();
+  }
+
+  size_t readBytes(char* out, size_t length) {
+    size_t n = 0;
+    while (n < length) {
+      const int c = read();
+      if (c < 0) {
+        break;
+      }
+      out[n++] = static_cast<char>(c);
+    }
+    return n;
+  }
+
+  void unread(int c) { pending_ = c; }
+
+  /** Next byte that isn't JSON whitespace, or -1 at end of stream. */
+  int readNonSpace() {
+    for (;;) {
+      const int c = read();
+      if (c != ' ' && c != '\n' && c != '\r' && c != '\t') {
+        return c;
+      }
+    }
+  }
+
+  /**
+   * Consume the stream up to and including the `[` that opens the top-level
+   * "ac" array. adsb.fi sends "ac" first, so this skips only a few bytes.
+   */
+  bool seekAircraftArray() {
+    static const char kKey[] = "\"ac\"";
+    constexpr size_t kKeyLen = sizeof(kKey) - 1;
+    size_t matched = 0;
+    while (matched < kKeyLen) {
+      const int c = read();
+      if (c < 0) {
+        return false;
+      }
+      if (c == kKey[matched]) {
+        ++matched;
+      } else {
+        matched = (c == kKey[0]) ? 1 : 0;
+      }
+    }
+    return readNonSpace() == ':' && readNonSpace() == '[';
+  }
+
+ private:
+  BodyReader* body_;
+  int pending_ = -1;
+};
+
+#if defined(ESP8266)
+/** After a failed fetch: grow the TLS receive buffer if a record overflowed. */
+void noteTlsError(SecureClient& client) {
+  const int err = client.getLastSSLError();
+  if (err == BR_ERR_TOO_LARGE && !s_tls_full_rx_buffer) {
+    s_tls_full_rx_buffer = true;
+    Serial.println("adsb: TLS record too large -- using 16 KB buffer from now on");
+  } else if (err != 0) {
+    Serial.printf("adsb: TLS error %d, free heap %u\n", err,
+                  static_cast<unsigned>(ESP.getFreeHeap()));
+  }
+}
+#endif
 
 float kmToNauticalMiles(float km) { return km / kKmPerNm; }
 
@@ -244,9 +374,11 @@ void fillTagFields(Aircraft* ac, const JsonObject& plane) {
 }  // namespace
 
 void init() {
+#if PLANE_RADAR_HAS_RTOS
   if (s_mutex == nullptr) {
     s_mutex = xSemaphoreCreateMutex();
   }
+#endif
 }
 
 void setPollFn(PollFn fn) { s_poll_fn = fn; }
@@ -259,9 +391,7 @@ unsigned long lastUpdateMs() { return s_last_update_ms; }
 
 size_t snapshotAircraft(Aircraft* out, size_t max_out,
                         unsigned long* out_last_update_ms) {
-  if (s_mutex != nullptr) {
-    xSemaphoreTake(s_mutex, portMAX_DELAY);
-  }
+  lock();
   const size_t count =
       s_aircraft_count < max_out ? s_aircraft_count : max_out;
   for (size_t i = 0; i < count; ++i) {
@@ -270,9 +400,7 @@ size_t snapshotAircraft(Aircraft* out, size_t max_out,
   if (out_last_update_ms != nullptr) {
     *out_last_update_ms = s_last_update_ms;
   }
-  if (s_mutex != nullptr) {
-    xSemaphoreGive(s_mutex);
-  }
+  unlock();
   return count;
 }
 
@@ -286,9 +414,10 @@ bool fetchUpdate(double center_lat, double center_lon, float fetch_radius_km) {
   url += "/dist/";
   url += String(dist_nm, 1);
 
-  // Keep only the fields we render; the rest never reaches RAM.
+  // Keep only the fields we render; the rest never reaches RAM. The filter
+  // applies to one element of "ac" at a time (see the parse loop below).
   JsonDocument filter;
-  JsonObject f = filter["ac"].add<JsonObject>();
+  JsonObject f = filter.to<JsonObject>();
   for (const char* key :
        {"lat", "lon", "true_heading", "mag_heading", "track", "dir", "gs",
         "tas", "ias", "alt_baro", "alt_geom", "seen_pos", "flight", "hex", "t",
@@ -296,8 +425,13 @@ bool fetchUpdate(double center_lat, double center_lon, float fetch_radius_km) {
     f[key] = true;
   }
 
-  WiFiClientSecure client;
+  SecureClient client;
   client.setInsecure();
+#if defined(ESP8266)
+  client.setBufferSizes(
+      s_tls_full_rx_buffer ? kTlsRxBufferFullBytes : kTlsRxBufferSmallBytes,
+      kTlsTxBufferBytes);
+#endif
 
   HTTPClient http;
   if (!http.begin(client, url)) {
@@ -314,6 +448,9 @@ bool fetchUpdate(double center_lat, double center_lon, float fetch_radius_km) {
   const int code = performGetWithPoll(http);
   if (code != HTTP_CODE_OK) {
     Serial.printf("adsb: HTTP %d\n", code);
+#if defined(ESP8266)
+    noteTlsError(client);
+#endif
     http.end();
     return false;
   }
@@ -335,59 +472,94 @@ bool fetchUpdate(double center_lat, double center_lon, float fetch_radius_km) {
 
   PollingSocketSource source(http, *stream, millis() + kRequestTimeoutMs);
   BodyReader body(source, framing, http.getSize());
-  JsonDocument doc;
-  const DeserializationError err =
-      deserializeJson(doc, body, DeserializationOption::Filter(filter));
-  // Read off the terminating chunk the parser stopped short of, so the socket
-  // sits at the end of the message. Not needed while every fetch builds its own
-  // connection, but a prerequisite for ever reusing one.
-  body.drain();
-  http.end();
-  if (err) {
+  ElementReader reader(body);
+
+  // Parse the "ac" array one aircraft at a time instead of deserializing the
+  // whole response: memory stays at one aircraft's worth of JSON no matter how
+  // busy the sky is (the full document is several KB per dozen aircraft, too
+  // much next to TLS on the ESP8266).
+  //
+  // Parse into a separate buffer, then publish atomically so a reader on
+  // another thread never sees a half-updated list. Static: too big for the
+  // ESP8266's 4 KB stack.
+  static Aircraft parsed[kMaxAircraft];
+  size_t n = 0;
+  bool ok = reader.seekAircraftArray();
+  if (!ok) {
     if (body.framingError()) {
       Serial.println("adsb: malformed chunked body");
     } else if (body.bytesRead() == 0) {
       Serial.println("adsb: empty response");
     } else {
-      Serial.printf("adsb: JSON parse error: %s\n", err.c_str());
+      Serial.println("adsb: no \"ac\" array in response");
     }
-    return false;
   }
 
-  // Parse into a local buffer, then publish atomically so a reader on another
-  // thread never sees a half-updated list.
-  Aircraft parsed[kMaxAircraft];
-  size_t n = 0;
-  JsonArray ac = doc["ac"].as<JsonArray>();
-  if (!ac.isNull()) {
-    for (JsonObject plane : ac) {
-      if (n >= kMaxAircraft) {
-        break;
+  JsonDocument doc;
+  int next = ok ? reader.readNonSpace() : ']';
+  if (next != ']') {
+    reader.unread(next);
+  }
+  while (ok && next != ']' && n < kMaxAircraft) {
+    const DeserializationError err =
+        deserializeJson(doc, reader, DeserializationOption::Filter(filter));
+    if (err) {
+      if (body.framingError()) {
+        Serial.println("adsb: malformed chunked body");
+      } else {
+        Serial.printf("adsb: JSON parse error: %s\n", err.c_str());
       }
-      if (!plane["lat"].is<float>() || !plane["lon"].is<float>()) {
-        continue;
-      }
-      if (isOnGround(plane) && !config::kAdsbShowGroundAircraft) {
-        continue;
-      }
-
-      parsed[n].lat = plane["lat"].as<float>();
-      parsed[n].lon = plane["lon"].as<float>();
-      parsed[n].nose_deg = pickNoseHeading(plane);
-      parsed[n].track_deg = pickTrackHeading(plane);
-      parsed[n].gs_knots = pickGroundSpeed(plane);
-
-      // seen_pos: seconds since this position was measured. Use it as the
-      // dead-reckoning age offset, capped so a very stale fix isn't flung far.
-      float seen_pos = 0.0f;
-      readJsonFloat(plane, "seen_pos", &seen_pos);
-      if (seen_pos < 0.0f) seen_pos = 0.0f;
-      if (seen_pos > 30.0f) seen_pos = 30.0f;
-      parsed[n].pos_age_ms = static_cast<uint32_t>(seen_pos * 1000.0f);
-
-      fillTagFields(&parsed[n], plane);
-      ++n;
+      ok = false;
+      break;
     }
+
+    const JsonObject plane = doc.as<JsonObject>();
+    next = reader.readNonSpace();
+    if (next != ',' && next != ']') {
+      Serial.println("adsb: malformed \"ac\" array");
+      ok = false;
+      break;
+    }
+
+    if (!plane["lat"].is<float>() || !plane["lon"].is<float>()) {
+      continue;
+    }
+    if (isOnGround(plane) && !config::kAdsbShowGroundAircraft) {
+      continue;
+    }
+
+    parsed[n].lat = plane["lat"].as<float>();
+    parsed[n].lon = plane["lon"].as<float>();
+    parsed[n].nose_deg = pickNoseHeading(plane);
+    parsed[n].track_deg = pickTrackHeading(plane);
+    parsed[n].gs_knots = pickGroundSpeed(plane);
+
+    // seen_pos: seconds since this position was measured. Use it as the
+    // dead-reckoning age offset, capped so a very stale fix isn't flung far.
+    float seen_pos = 0.0f;
+    readJsonFloat(plane, "seen_pos", &seen_pos);
+    if (seen_pos < 0.0f) seen_pos = 0.0f;
+    if (seen_pos > 30.0f) seen_pos = 30.0f;
+    parsed[n].pos_age_ms = static_cast<uint32_t>(seen_pos * 1000.0f);
+
+    fillTagFields(&parsed[n], plane);
+    ++n;
+  }
+
+  // Read off the rest of the message so the socket sits at its end. Not needed
+  // while every fetch builds its own connection, but a prerequisite for ever
+  // reusing one. Skipped when the list is full (the rest is just discarded).
+  if (ok && next == ']') {
+    body.drain();
+  }
+#if defined(ESP8266)
+  if (!ok) {
+    noteTlsError(client);
+  }
+#endif
+  http.end();
+  if (!ok) {
+    return false;
   }
 
   publish(parsed, n);

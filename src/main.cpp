@@ -1,14 +1,15 @@
 /**
- * Plane Radar — WiFi setup, then radar UI on the round GC9A01 display.
+ * Plane Radar — WiFi setup, then radar UI (GC9A01 round display on the
+ * ESP32-C3 build, ST7789 on the GeekMagic SmallTV / ESP8266 build).
  */
 
-#include <Arduino.h>
-#include <WiFi.h>
+#include "platform.h"
 
 #include "config.h"
 #include "hardware/display.h"
 #include "services/adsb_client.h"
 #include "services/radar_location.h"
+#include "services/recovery.h"
 #include "services/wifi_setup.h"
 #include "ui/radar_display.h"
 #include "ui/radar_range.h"
@@ -49,6 +50,13 @@ void handleBootButton() {
   }
 }
 
+void fetchAircraft() {
+  services::adsb::fetchUpdate(services::location::lat(),
+                              services::location::lon(),
+                              ui::radar::fetchRadiusKm());
+}
+
+#if PLANE_RADAR_HAS_RTOS
 // ADS-B fetch runs on its own task: the HTTPS request blocks for ~1-2 s, and
 // keeping it off the main loop lets the radar keep redrawing (dead-reckoned) at
 // 4 Hz throughout. The task publishes into the shared aircraft buffer under a
@@ -56,13 +64,28 @@ void handleBootButton() {
 void adsbFetchTask(void*) {
   for (;;) {
     if (WiFi.status() == WL_CONNECTED) {
-      services::adsb::fetchUpdate(services::location::lat(),
-                                  services::location::lon(),
-                                  ui::radar::fetchRadiusKm());
+      fetchAircraft();
     }
     vTaskDelay(pdMS_TO_TICKS(config::kAdsbFetchIntervalMs));
   }
 }
+#else
+// No threads (ESP8266): fetch inline from loop(). The radar holds still for
+// the ~1-2 s the HTTPS request takes, then catches up by dead-reckoning.
+unsigned long g_last_fetch_ms = 0;
+bool g_fetched_once = false;
+
+void fetchAircraftIfDue() {
+  if (g_fetched_once &&
+      millis() - g_last_fetch_ms < config::kAdsbFetchIntervalMs) {
+    return;
+  }
+  g_fetched_once = true;
+  g_last_fetch_ms = millis();
+  fetchAircraft();
+  g_last_redraw_ms = 0;  // show the fresh positions right away
+}
+#endif
 
 }  // namespace
 
@@ -72,6 +95,7 @@ void setup() {
   Serial.println();
   Serial.println("Plane Radar");
 
+  services::recovery::bootGuard();
   bootButtonInit();
   displayInit();
   if (wifiShowsSetupScreenOnBoot()) {
@@ -81,16 +105,26 @@ void setup() {
   ui::radar::rangeInit();
   services::adsb::init();
 
-  if (wifiSetupConnect()) {
+  const bool connected = wifiSetupConnect();
+  // Reserve the frame buffer only now: the Wi-Fi connect and the setup portal
+  // need the RAM more (it's tight on the ESP8266), and this is still before
+  // the first TLS fetch fragments the heap.
+  ui::radarDisplayInit();
+  if (connected) {
     showRadarIfConnected();
   }
 
+#if PLANE_RADAR_HAS_RTOS
   // Start the background ADS-B fetch (pinned to core 0, away from the render
   // loop on core 1). It checks Wi-Fi state each cycle.
   xTaskCreatePinnedToCore(adsbFetchTask, "adsb", 16384, nullptr, 1, nullptr, 0);
+#endif
+  Serial.printf("Free heap after setup: %u\n",
+                static_cast<unsigned>(ESP.getFreeHeap()));
 }
 
 void loop() {
+  services::recovery::loop();
   handleBootButton();
   wifiLoop();
 
@@ -115,6 +149,9 @@ void loop() {
     }
   } else {
     g_wifi_down_since = 0;
+#if !PLANE_RADAR_HAS_RTOS
+    fetchAircraftIfDue();
+#endif
     if (!g_radar_visible) {
       showRadarIfConnected();
     } else if (millis() - g_last_redraw_ms >= config::kRadarRedrawIntervalMs) {

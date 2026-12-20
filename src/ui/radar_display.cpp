@@ -8,15 +8,20 @@
 #include <cstdlib>
 
 #include "config.h"
+#include "platform.h"
 #include "hardware/display.h"
 #include "hardware/display_font.h"
 #include "services/adsb_client.h"
 #include "services/radar_location.h"
+#include "ui/band.h"
 #include "ui/radar_range.h"
 #include "ui/radar_theme.h"
 #include "ui/runway_overlay.h"
 
 namespace ui {
+
+int g_band_top = 0;
+
 namespace radar {
 
 uint16_t kColorBackground = 0x0000;
@@ -53,6 +58,18 @@ int s_scale_label_h = 0;
 lgfx::LovyanGFX* s_draw = &tft;
 LGFX_Sprite s_frame(&tft);
 bool s_frame_ready = false;
+
+#if defined(ESP8266)
+/** Rows per band: 240×30 RGB332 = 7.2 KB, 8 bands per frame. */
+constexpr int kBandRows = 30;
+#else
+/** Whole frame in one sprite (57.6 KB RGB332). */
+constexpr int kBandRows = radar::kSize;
+#endif
+
+/** millis() of the frame being drawn: every band dead-reckons to the same
+ *  instant, so aircraft don't shift between bands of one frame. */
+unsigned long s_frame_ms = 0;
 
 class DrawScope {
  public:
@@ -179,7 +196,7 @@ void initPalette() {
   radar::kColorLabel = tft.color565(255, 255, 255);
   radar::kColorCenter = tft.color565(255, 255, 255);
   // GC9A01 BGR panel: swap R/B in color565 so logical red renders red on screen.
-  if (config::kDisplayRgbOrder) {
+  if (config::kPaletteSwapAircraftRB) {
     radar::kColorAircraft =
         tft.color565(radar::kAircraftB, radar::kAircraftG, radar::kAircraftR);
   } else {
@@ -227,7 +244,7 @@ void extrapolatedLatLon(const services::adsb::Aircraft& plane,
     return;
   }
   // Elapsed since the fix was measured = time since fetch + the fix's own age.
-  const unsigned long elapsed_ms = (millis() - base_ms) + plane.pos_age_ms;
+  const unsigned long elapsed_ms = (s_frame_ms - base_ms) + plane.pos_age_ms;
   const float elapsed_h = static_cast<float>(elapsed_ms) / 3600000.0f;
   const float dist_km = plane.gs_knots * 1.852f * elapsed_h;  // knots -> km
   if (dist_km <= 0.0f) {
@@ -297,7 +314,7 @@ bool beyondRingEdgeDotFromLatLon(float lat, float lon, int* out_x, int* out_y) {
 }
 
 void drawBeyondRingDot(int x, int y) {
-  s_draw->fillSmoothCircle(x, y, radar::kBeyondRingDotRadiusPx,
+  s_draw->fillSmoothCircle(x, bandY(y), radar::kBeyondRingDotRadiusPx,
                            radar::kColorAircraft);
 }
 
@@ -372,8 +389,9 @@ void drawHeadingTriangle(int cx, int cy, float heading_deg, uint16_t color) {
   const int wing_x = static_cast<int>(lroundf(cos_h * radar::kAircraftTailHalfPx));
   const int wing_y = static_cast<int>(lroundf(sin_h * radar::kAircraftTailHalfPx));
 
-  s_draw->fillTriangle(tip_x, tip_y, base_x + wing_x, base_y + wing_y,
-                       base_x - wing_x, base_y - wing_y, color);
+  s_draw->fillTriangle(tip_x, bandY(tip_y), base_x + wing_x,
+                       bandY(base_y + wing_y), base_x - wing_x,
+                       bandY(base_y - wing_y), color);
 }
 
 void drawSpeedVector(int cx, int cy, float heading_deg, float track_deg,
@@ -395,7 +413,8 @@ void drawSpeedVector(int cx, int cy, float heading_deg, float track_deg,
   if (ex == tip_x && ey == tip_y) {
     return;
   }
-  s_draw->drawWideLine(tip_x, tip_y, ex, ey, radar::kAircraftTrackLineHalfWidth,
+  s_draw->drawWideLine(tip_x, bandY(tip_y), ex, bandY(ey),
+                       radar::kAircraftTrackLineHalfWidth,
                        color);
 }
 
@@ -458,19 +477,19 @@ void drawAircraftTag(int x, int y, const services::adsb::Aircraft& plane) {
 
   if (plane.callsign[0] != '\0') {
     s_draw->setTextColor(radar::kColorLabel, radar::kColorBackground);
-    s_draw->drawString(plane.callsign, anchor_x, ly);
+    s_draw->drawString(plane.callsign, anchor_x, bandY(ly));
   }
   ly += line_h;
 
   if (plane.type[0] != '\0') {
     s_draw->setTextColor(radar::kColorTagType, radar::kColorBackground);
-    s_draw->drawString(plane.type, anchor_x, ly);
+    s_draw->drawString(plane.type, anchor_x, bandY(ly));
   }
   ly += line_h;
 
   if (plane.alt[0] != '\0') {
     s_draw->setTextColor(radar::kColorTagAltitude, radar::kColorBackground);
-    s_draw->drawString(plane.alt, anchor_x, ly);
+    s_draw->drawString(plane.alt, anchor_x, bandY(ly));
   }
 }
 
@@ -514,11 +533,18 @@ void sortBeyondDotsFarFirst(BeyondDotDrawItem* items, size_t count) {
 void drawAircraft() {
   initLabelMetrics();
 
+#if PLANE_RADAR_HAS_RTOS
   // Snapshot under the adsb lock (the fetch may run on another thread).
   static services::adsb::Aircraft planes[services::adsb::kMaxAircraft];
   unsigned long base_ms = 0;
   const size_t n = services::adsb::snapshotAircraft(
       planes, services::adsb::kMaxAircraft, &base_ms);
+#else
+  // Single-threaded: the list can't change mid-frame, so skip the copy.
+  const services::adsb::Aircraft* planes = services::adsb::aircraftList();
+  const unsigned long base_ms = services::adsb::lastUpdateMs();
+  const size_t n = services::adsb::aircraftCount();
+#endif
 
   AircraftDrawItem items[services::adsb::kMaxAircraft];
   BeyondDotDrawItem dots[services::adsb::kMaxAircraft];
@@ -599,7 +625,7 @@ void drawCardinalLabel(const char* text, int x, int y, textdatum_t datum) {
   applyCardinalStyle();
   s_draw->setTextDatum(datum);
   s_draw->setTextColor(radar::kColorLabel, radar::kColorBackground);
-  s_draw->drawString(text, x, y);
+  s_draw->drawString(text, x, bandY(y));
 }
 
 void drawScaleLabelWithBackground(const char* text, int x, int y) {
@@ -614,10 +640,10 @@ void drawScaleLabelWithBackground(const char* text, int x, int y) {
   const int left = x - tw - kPadX;
   const int top = y - th / 2 - kPadY;
 
-  s_draw->fillRect(left, top, tw + kPadX * 2, th + kPadY * 2,
+  s_draw->fillRect(left, bandY(top), tw + kPadX * 2, th + kPadY * 2,
                    radar::kColorBackground);
   s_draw->setTextColor(radar::kColorGrid, radar::kColorBackground);
-  s_draw->drawString(text, x, y);
+  s_draw->drawString(text, x, bandY(y));
 }
 
 void drawGridRing(int cx, int cy, int r, uint16_t color) {
@@ -627,7 +653,7 @@ void drawGridRing(int cx, int cy, int r, uint16_t color) {
   const int thickness =
       std::max(1, static_cast<int>(radar::kGridStrokeHalfWidth * 2.0f));
   for (int i = 0; i < thickness && r - i > 0; ++i) {
-    s_draw->drawCircle(cx, cy, r - i, color);
+    s_draw->drawCircle(cx, bandY(cy), r - i, color);
   }
 }
 
@@ -639,14 +665,15 @@ void drawRings(int cx, int cy, int outer_radius) {
 }
 
 void drawCrosshairs(int cx, int cy, int radius, uint16_t color) {
-  s_draw->drawWideLine(cx, cy - radius, cx, cy + radius,
+  s_draw->drawWideLine(cx, bandY(cy - radius), cx, bandY(cy + radius),
                        radar::kGridStrokeHalfWidth, color);
-  s_draw->drawWideLine(cx - radius, cy, cx + radius, cy,
+  s_draw->drawWideLine(cx - radius, bandY(cy), cx + radius, bandY(cy),
                        radar::kGridStrokeHalfWidth, color);
 }
 
 void drawCenterDot(int cx, int cy) {
-  s_draw->fillSmoothCircle(cx, cy, radar::kCenterDotRadius, radar::kColorCenter);
+  s_draw->fillSmoothCircle(cx, bandY(cy), radar::kCenterDotRadius,
+                           radar::kColorCenter);
 }
 
 void drawCardinalLabels() {
@@ -697,7 +724,7 @@ bool ensureFrameSprite() {
     return true;
   }
   s_frame.setColorDepth(lgfx::color_depth_t::rgb332_1Byte);
-  if (!s_frame.createSprite(radar::kSize, radar::kSize)) {
+  if (!s_frame.createSprite(radar::kSize, kBandRows)) {
     Serial.println("radar: frame sprite alloc failed");
     return false;
   }
@@ -705,20 +732,39 @@ bool ensureFrameSprite() {
   return true;
 }
 
-// Double-buffered frame: composite the grid AND aircraft into the off-screen
-// sprite, then blit it to the panel in a single pushSprite. Because the panel
-// is updated in one pass, labels never show an erase/redraw gap — no flicker.
+// Off-screen composition: draw the grid AND aircraft into the sprite, then
+// blit it to the panel in one pushSprite, so labels never show an
+// erase/redraw gap -- no flicker. Where RAM allows (ESP32) the sprite is the
+// whole frame; on ESP8266 it is one band, drawn and pushed top to bottom.
 void renderFrame() {
-  drawStaticGrid(s_frame);  // opens its own DrawScope(s_frame)
-  {
-    const DrawScope scope(s_frame);
-    drawAircraft();
+  s_frame_ms = millis();
+  for (int top = 0; top < radar::kSize; top += kBandRows) {
+    g_band_top = top;
+    drawStaticGrid(s_frame);  // opens its own DrawScope(s_frame)
+    {
+      const DrawScope scope(s_frame);
+      drawAircraft();
+    }
+    s_frame.pushSprite(0, top);
+    yield();  // ESP8266 watchdog / Wi-Fi stack between bands
   }
-  s_frame.pushSprite(0, 0);
+  g_band_top = 0;
+  tft.setTextDatum(textdatum_t::top_left);
+}
+
+/** Fallback when the sprite can't be allocated: draw straight to the panel. */
+void renderDirect() {
+  s_frame_ms = millis();
+  g_band_top = 0;
+  const DrawScope scope(tft);
+  drawStaticGrid(tft);
+  drawAircraft();
   tft.setTextDatum(textdatum_t::top_left);
 }
 
 }  // namespace
+
+void radarDisplayInit() { ensureFrameSprite(); }
 
 void radarDisplayDraw() {
   initPalette();
@@ -728,23 +774,9 @@ void radarDisplayDraw() {
     renderFrame();
     return;
   }
-
-  // Fallback when the sprite can't be allocated: draw straight to the panel.
-  const DrawScope scope(tft);
-  drawStaticGrid(tft);
-  drawAircraft();
-  tft.setTextDatum(textdatum_t::top_left);
+  renderDirect();
 }
 
-void radarDisplayRefreshAircraft() {
-  initPalette();
-
-  if (ensureFrameSprite()) {
-    renderFrame();
-    return;
-  }
-
-  radarDisplayDraw();
-}
+void radarDisplayRefreshAircraft() { radarDisplayDraw(); }
 
 }  // namespace ui

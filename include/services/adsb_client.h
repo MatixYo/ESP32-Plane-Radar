@@ -20,7 +20,12 @@ struct Aircraft {
   char alt[12];
 };
 
+#if defined(ESP8266)
+/** ESP8266 RAM is tight; nearest-first doesn't matter, the radius caps it. */
+constexpr size_t kMaxAircraft = 32;
+#else
 constexpr size_t kMaxAircraft = 64;
+#endif
 
 /** Create the internal lock. Call once before any fetch/snapshot. */
 void init();

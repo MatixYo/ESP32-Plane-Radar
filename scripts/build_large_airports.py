@@ -129,6 +129,8 @@ def render_header(airport_count: int, segment_count: int) -> str:
             "#include <cstddef>",
             "#include <cstdint>",
             "",
+            "#include <pgmspace.h>",
+            "",
             "namespace data::large_airports {",
             "",
             "struct Airport {",
@@ -149,8 +151,10 @@ def render_header(airport_count: int, segment_count: int) -> str:
             f"constexpr size_t kAirportCount = {airport_count};",
             f"constexpr size_t kRunwayCount = {segment_count};",
             "",
-            "extern const Airport kAirports[];",
-            "extern const Runway kRunways[];",
+            "// In flash (PROGMEM): on ESP8266 plain const data is copied to RAM.",
+            "// Read entries with memcpy_P, not by direct access.",
+            "extern const Airport kAirports[] PROGMEM;",
+            "extern const Runway kRunways[] PROGMEM;",
             "",
             "}  // namespace data::large_airports",
             "",
@@ -168,14 +172,14 @@ def render_cpp(
         "",
         "namespace data::large_airports {",
         "",
-        "const Airport kAirports[] = {",
+        "const Airport kAirports[] PROGMEM = {",
     ]
     for ident, lat, lon in airport_rows:
         lines.append(f'  {{"{ident}", {lat}, {lon}}},')
     lines += [
         "};",
         "",
-        "const Runway kRunways[] = {",
+        "const Runway kRunways[] PROGMEM = {",
     ]
     for airport_idx, le_lat, le_lon, he_lat, he_lon, length_m in segments:
         lines.append(
