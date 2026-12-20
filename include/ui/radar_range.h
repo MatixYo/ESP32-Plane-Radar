@@ -47,6 +47,8 @@ bool useMiles();
 bool showRunways();
 /** WiFi portal checkbox: "T" = miles, otherwise km. */
 void saveMilesFromPortal(const char* checkbox_value);
+/** Portal "range" field: ring-3 distance in km; snaps to the nearest preset. */
+void saveRangeFromPortal(const char* ring3_km_value);
 void saveRunwaysFromPortal(const char* checkbox_value);
 void formatRing3Label(char* buf, size_t len, float ring3_km, bool use_miles);
 void formatCurrentRing3Label(char* buf, size_t len);

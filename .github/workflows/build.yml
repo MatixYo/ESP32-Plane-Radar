@@ -43,6 +43,16 @@ jobs:
       - name: Merge web-flash image
         run: pio run -t merge -e supermini
 
+      - name: Build GeekMagic SmallTV (ESP8266)
+        run: pio run -e smalltv
+
+      - name: Upload SmallTV firmware
+        uses: actions/upload-artifact@v4
+        with:
+          name: plane-radar-smalltv
+          if-no-files-found: error
+          path: .pio/build/smalltv/firmware.bin
+
       - name: Upload firmware artifacts
         uses: actions/upload-artifact@v4
         with:

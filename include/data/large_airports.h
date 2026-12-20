@@ -4,6 +4,8 @@
 #include <cstddef>
 #include <cstdint>
 
+#include <pgmspace.h>
+
 namespace data::large_airports {
 
 struct Airport {
@@ -24,7 +26,9 @@ struct Runway {
 constexpr size_t kAirportCount = 1166;
 constexpr size_t kRunwayCount = 1706;
 
-extern const Airport kAirports[];
-extern const Runway kRunways[];
+// In flash (PROGMEM): on ESP8266 plain const data is copied to RAM.
+// Read entries with memcpy_P, not by direct access.
+extern const Airport kAirports[] PROGMEM;
+extern const Runway kRunways[] PROGMEM;
 
 }  // namespace data::large_airports

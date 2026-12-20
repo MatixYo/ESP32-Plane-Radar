@@ -219,13 +219,31 @@ void statusScreenPortal() {
                 sizeof(lines) / sizeof(lines[0]));
 }
 
+void statusScreenPortalNote(const char* text) {
+  // Bottom strip, below the centered instruction block.
+  constexpr int kNoteH = 22;
+  constexpr int kNoteY = config::kDisplayHeight - kNoteH;
+  tft.fillRect(0, kNoteY, config::kDisplayWidth, kNoteH, config::kColorBlack);
+  tft.setFont(&fonts::Font2);
+  tft.setTextSize(1);
+  tft.setTextColor(config::kTextOnBlack, config::kColorBlack);
+  tft.setTextDatum(textdatum_t::middle_center);
+  tft.drawString(text, kCenterX, kNoteY + kNoteH / 2);
+  displayFontEnsureLoaded(tft);  // other screens expect the smooth font back
+}
+
 void statusScreenConnectFailed() {
   const TextLine lines[] = {
       {"Could not connect", 1.15f, &kGfxTitle},
       {"Check Wi-Fi password", 1.0f, &kGfxBody},
       {"and signal strength.", 1.0f, &kGfxBody},
+#if defined(BOARD_SMALLTV)
+      {"Retrying", 1.0f, &kGfxBody},
+      {"automatically...", 1.0f, &kGfxBody},
+#else
       {"Hold BOOT 3 sec", 1.0f, &kGfxBody},
       {"to reset Wi-Fi", 1.0f, &kGfxBody},
+#endif
   };
   drawTextBlock(config::kColorYellow, config::kTextOnYellow, lines,
                 sizeof(lines) / sizeof(lines[0]));

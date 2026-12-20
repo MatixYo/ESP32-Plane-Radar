@@ -2,12 +2,14 @@
 
 #include <lgfx/v1/lgfx_fonts.hpp>
 
+#include <bitset>
 #include <cmath>
 #include <cstdlib>
 
 #include "data/large_airports.h"
 #include "hardware/display_font.h"
 #include "services/radar_location.h"
+#include "ui/band.h"
 #include "ui/radar_range.h"
 #include "ui/radar_theme.h"
 
@@ -18,8 +20,22 @@ constexpr float kKmPerDeg = 111.0f;
 constexpr float kDegToRad = 3.14159265f / 180.0f;
 constexpr size_t kMaxAirportLabels = 32;
 
-bool s_in_range[data::large_airports::kAirportCount];
-bool s_label_pending[data::large_airports::kAirportCount];
+// Bitset: ~150 bytes instead of ~1.2 KB as a bool array (matters on ESP8266).
+std::bitset<data::large_airports::kAirportCount> s_label_pending;
+
+/**
+ * Runways whose airport is within the fetch radius. Scanning all ~1700 table
+ * entries (in flash) on every redraw is wasteful -- and on ESP8266 the scene is
+ * drawn once per band -- so the list is rebuilt only when the radar center or
+ * range changes.
+ */
+constexpr size_t kMaxCachedRunways = 96;
+uint16_t s_cached_runways[kMaxCachedRunways];
+size_t s_cached_runway_count = 0;
+bool s_cache_valid = false;
+double s_cache_lat = 0.0;
+double s_cache_lon = 0.0;
+float s_cache_radius_km = 0.0f;
 
 bool s_runway_label_ready = false;
 bool s_runway_label_use_vlw = false;
@@ -171,11 +187,12 @@ void drawBoldRunwayLabel(lgfx::LGFXBase& gfx, const char* ident, int mx, int my)
   gfx.setTextDatum(textdatum_t::bottom_center);
   const int left = mx - tw / 2 - kPadX;
   const int top = my - th - kPadY;
-  gfx.fillRect(left, top, tw + kPadX * 2, th + kPadY, radar::kColorBackground);
+  gfx.fillRect(left, bandY(top), tw + kPadX * 2, th + kPadY,
+               radar::kColorBackground);
   gfx.setTextColor(radar::kColorRunwayLabel, radar::kColorBackground);
-  gfx.drawString(ident, mx - 1, my);
-  gfx.drawString(ident, mx + 1, my);
-  gfx.drawString(ident, mx, my);
+  gfx.drawString(ident, mx - 1, bandY(my));
+  gfx.drawString(ident, mx + 1, bandY(my));
+  gfx.drawString(ident, mx, bandY(my));
 }
 
 bool drawRunwayLine(lgfx::LGFXBase& gfx, const data::large_airports::Runway& rw) {
@@ -198,7 +215,7 @@ bool drawRunwayLine(lgfx::LGFXBase& gfx, const data::large_airports::Runway& rw)
   clipPointToOuterRing(x0, y0, &x1, &y1);
   clipPointToOuterRing(x1, y1, &x0, &y0);
 
-  gfx.drawWideLine(x0, y0, x1, y1, radar::kRunwayLineHalfWidth,
+  gfx.drawWideLine(x0, bandY(y0), x1, bandY(y1), radar::kRunwayLineHalfWidth,
                    radar::kColorRunway);
   return true;
 }
@@ -246,6 +263,43 @@ void drawAirportLabel(lgfx::LGFXBase& gfx,
   drawBoldRunwayLabel(gfx, ap.ident, lx, ly);
 }
 
+void refreshRunwayCache(float radius_km) {
+  const double lat = services::location::lat();
+  const double lon = services::location::lon();
+  if (s_cache_valid && lat == s_cache_lat && lon == s_cache_lon &&
+      radius_km == s_cache_radius_km) {
+    return;
+  }
+
+  std::bitset<data::large_airports::kAirportCount> checked;
+  std::bitset<data::large_airports::kAirportCount> in_range;
+  s_cached_runway_count = 0;
+  for (size_t i = 0; i < data::large_airports::kRunwayCount; ++i) {
+    uint16_t ap_idx = 0;
+    memcpy_P(&ap_idx, &data::large_airports::kRunways[i].airport_idx,
+             sizeof(ap_idx));
+    if (!checked[ap_idx]) {
+      checked[ap_idx] = true;
+      data::large_airports::Airport ap;
+      memcpy_P(&ap, &data::large_airports::kAirports[ap_idx], sizeof(ap));
+      float dx_km = 0.0f;
+      float dy_km = 0.0f;
+      float dist_km = 0.0f;
+      offsetKmFromCenter(e7ToDeg(ap.lat_e7), e7ToDeg(ap.lon_e7), &dx_km,
+                         &dy_km, &dist_km);
+      in_range[ap_idx] = (dist_km <= radius_km);
+    }
+    if (in_range[ap_idx] && s_cached_runway_count < kMaxCachedRunways) {
+      s_cached_runways[s_cached_runway_count++] = static_cast<uint16_t>(i);
+    }
+  }
+
+  s_cache_lat = lat;
+  s_cache_lon = lon;
+  s_cache_radius_km = radius_km;
+  s_cache_valid = true;
+}
+
 }  // namespace
 
 void drawLargeAirportRunways(lgfx::LGFXBase& gfx) {
@@ -258,26 +312,15 @@ void drawLargeAirportRunways(lgfx::LGFXBase& gfx) {
   uint16_t label_airports[kMaxAirportLabels];
   size_t label_count = 0;
 
-  for (size_t i = 0; i < data::large_airports::kAirportCount; ++i) {
-    s_in_range[i] = false;
-    s_label_pending[i] = false;
-  }
+  refreshRunwayCache(radius_km);
+  s_label_pending.reset();
 
-  for (size_t i = 0; i < data::large_airports::kRunwayCount; ++i) {
-    const auto& rw = data::large_airports::kRunways[i];
+  for (size_t c = 0; c < s_cached_runway_count; ++c) {
+    // The tables live in flash (PROGMEM); copy each entry out before use.
+    data::large_airports::Runway rw;
+    memcpy_P(&rw, &data::large_airports::kRunways[s_cached_runways[c]],
+             sizeof(rw));
     const uint16_t ap_idx = rw.airport_idx;
-    if (!s_in_range[ap_idx]) {
-      const auto& ap = data::large_airports::kAirports[ap_idx];
-      float dx_km = 0.0f;
-      float dy_km = 0.0f;
-      float dist_km = 0.0f;
-      offsetKmFromCenter(e7ToDeg(ap.lat_e7), e7ToDeg(ap.lon_e7), &dx_km, &dy_km,
-                         &dist_km);
-      s_in_range[ap_idx] = (dist_km <= radius_km);
-    }
-    if (!s_in_range[ap_idx]) {
-      continue;
-    }
     if (!drawRunwayLine(gfx, rw)) {
       continue;
     }
@@ -294,7 +337,10 @@ void drawLargeAirportRunways(lgfx::LGFXBase& gfx) {
   initRunwayLabelStyle(gfx);
   applyRunwayLabelStyle(gfx);
   for (size_t i = 0; i < label_count; ++i) {
-    drawAirportLabel(gfx, data::large_airports::kAirports[label_airports[i]]);
+    data::large_airports::Airport ap;
+    memcpy_P(&ap, &data::large_airports::kAirports[label_airports[i]],
+             sizeof(ap));
+    drawAirportLabel(gfx, ap);
   }
 }
 

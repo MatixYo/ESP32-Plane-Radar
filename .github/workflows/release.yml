@@ -40,6 +40,7 @@ jobs:
         run: |
           pio run -e supermini
           pio run -t merge -e supermini
+          pio run -e smalltv
 
       - name: Package release files
         run: |
@@ -50,6 +51,9 @@ jobs:
           mkdir -p dist
           cp .pio/build/supermini/firmware-merged.bin "dist/plane-radar-${VERSION}.bin"
           sha256sum "dist/plane-radar-${VERSION}.bin" > "dist/plane-radar-${VERSION}.bin.sha256"
+          # SmallTV: plain app image for the web updater (no bootloader merge)
+          cp .pio/build/smalltv/firmware.bin "dist/plane-radar-smalltv-${VERSION}.bin"
+          sha256sum "dist/plane-radar-smalltv-${VERSION}.bin" > "dist/plane-radar-smalltv-${VERSION}.bin.sha256"
           echo "version=${VERSION}" >> "$GITHUB_ENV"
 
       - name: Publish GitHub Release

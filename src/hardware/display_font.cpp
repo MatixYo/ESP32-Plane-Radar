@@ -2,6 +2,23 @@
 
 #include "hardware/display.h"
 
+#if defined(ESP8266)
+// The ESP8266 platform has no board_build.embed_files; pull the font into
+// flash (.irom.text, the PROGMEM section) with .incbin instead. LovyanGFX
+// reads it back through memcpy_P, so it never needs to be copied to RAM.
+// UI_FONT_FILE (absolute path) comes from the smalltv env's build_flags.
+asm(R"(
+  .section .irom.text.ui_font, "a"
+  .balign 4
+  .global _binary_data_ui_font_vlw_start
+_binary_data_ui_font_vlw_start:
+  .incbin ")" UI_FONT_FILE R"("
+  .global _binary_data_ui_font_vlw_end
+_binary_data_ui_font_vlw_end:
+  .previous
+)");
+#endif
+
 extern "C" {
 extern const uint8_t _binary_data_ui_font_vlw_start[] asm(
     "_binary_data_ui_font_vlw_start");

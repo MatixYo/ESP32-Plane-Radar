@@ -6,6 +6,8 @@
 
 Firmware for an **ESP32-C3 Super Mini** and a **1.28″ round GC9A01** display (240×240). Shows a circular **ADS-B radar** around your configured location, with **WiFiManager** for first-time setup.
 
+Also runs on the **GeekMagic SmallTV / SmallTV Ultra** (ESP8266 + 1.54″ ST7789), flashed over Wi‑Fi — see [GeekMagic SmallTV](#geekmagic-smalltv-esp8266).
+
 ## What it does
 
 1. **Wi‑Fi setup** (if needed) — captive portal on AP **`PlaneRadar-Setup`**
@@ -190,8 +192,8 @@ Put the board in download mode (hold **BOOT**, tap **RESET**), then flash with C
 
 | Workflow | When | Output |
 |----------|------|--------|
-| [Build](.github/workflows/build.yml) | Push / PR to `main` | Artifact `plane-radar-supermini` (merged + split `.bin` files, ~90 days) |
-| [Release](.github/workflows/release.yml) | Git tag `v*` (e.g. `v1.0.0`) | GitHub Release asset `plane-radar-v1.0.0.bin` + `.sha256` |
+| [Build](.github/workflows/build.yml) | Push / PR to `main` | Artifacts `plane-radar-supermini` (merged + split `.bin` files) and `plane-radar-smalltv` (`firmware.bin`), ~90 days |
+| [Release](.github/workflows/release.yml) | Git tag `v*` (e.g. `v1.0.0`) | GitHub Release assets `plane-radar-v1.0.0.bin`, `plane-radar-smalltv-v1.0.0.bin` + `.sha256` |
 
 To ship a version users can download:
 
@@ -202,8 +204,37 @@ git push origin v1.0.0
 
 The release workflow builds firmware in CI and attaches the merged image to the release. Download from **Releases** on GitHub, then flash at **0x0** (ESP32-C3, 4 MB).
 
+## GeekMagic SmallTV (ESP8266)
+
+PlatformIO env **`smalltv`**: GeekMagic SmallTV / SmallTV Ultra (ESP-12F, 4 MB flash, 240×240 ST7789 IPS). The **SmallTV Pro** is ESP32-based and is not covered by this env.
+
+| Signal | GPIO |
+|--------|------|
+| SPI SCLK / MOSI | **14** / **13** (HSPI) |
+| DC / RST | **0** / **2** |
+| CS | not connected (SPI mode 3) |
+| Backlight | **5** (LOW = on) |
+
+The board has **no USB serial** (the USB-C port is power only), so firmware goes over Wi‑Fi:
+
+1. **First flash** (from the stock firmware) takes two steps, because the stock updater has too little free space for the full image (`ERROR[4]: Not Enough Space`):
+   1. Build the loader (`pio run -e smalltv-loader`). Join the **`GIFTV`** access point, open `http://192.168.4.1`, go to the firmware update page and upload `.pio/build/smalltv-loader/firmware.bin` (~310 KB).
+   2. After the reboot the screen stays dark. The loader joins the Wi‑Fi saved on the device, or else opens the access point **`PlaneRadar-Loader`**. Open `http://192.168.4.1/update` (or `http://<device-ip>/update`) and upload `.pio/build/smalltv/firmware.bin`.
+2. **Later updates**: `http://plane-radar.local/update` (the setup portal's **Update** menu), or from PlatformIO over the network:
+   ```bash
+   pio run -e smalltv -t upload --upload-port plane-radar.local   # or the device IP
+   ```
+
+Differences from the Super Mini build:
+
+- **No button.** The touch pad's GPIO is undocumented, so range is set in the portal (**Range ring** field: 5 / 10 / 15 / 25 km). Wi‑Fi reset: **Info → Erase WiFi config** in the portal; it also opens the setup AP by itself when the saved network can't be reached.
+- **Square screen**: the radar disc is drawn as on the round display, with black corners.
+- **Single-threaded**: the ADS-B fetch (every 8 s) runs in the main loop, so the picture pauses for the ~1–2 s HTTPS request. The frame is composed in 30-row bands (there isn't RAM for a full frame buffer next to TLS), redrawn at 2 Hz.
+- **Recovery mode**: after three crash resets in a row the device skips the app and serves only a firmware upload page — on the saved Wi‑Fi (`http://<ip>/update`) or, failing that, on its own AP **`PlaneRadar-Recovery`** (`http://192.168.4.1/update`). A bad build can therefore always be replaced without opening the case.
+
 ## Dependencies
 
 - [LovyanGFX](https://github.com/lovyan03/LovyanGFX)
 - [WiFiManager](https://github.com/tzapu/WiFiManager)
 - [ArduinoJson](https://github.com/bblanchon/ArduinoJson)
+- [Preferences](https://github.com/vshymanskyy/Preferences) (ESP8266 only: ESP32-style settings on LittleFS)

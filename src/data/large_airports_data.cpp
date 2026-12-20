@@ -3,7 +3,7 @@
 
 namespace data::large_airports {
 
-const Airport kAirports[] = {
+const Airport kAirports[] PROGMEM = {
   {"AGGH", -94280000, 1600549930},
   {"AYNZ", -65679950, 1467265440},
   {"AYPY", -94433804, 1472200012},
@@ -1172,7 +1172,7 @@ const Airport kAirports[] = {
   {"ZYTX", 416398000, 1234836680},
 };
 
-const Runway kRunways[] = {
+const Runway kRunways[] PROGMEM = {
   {0, -94317398, 1600449982, -94242601, 1600639954, 2200},
   {1, -65688700, 1467149960, -65707800, 1467370000, 2438},
   {2, -94308701, 1472140045, -94520998, 1472270050, 2750},

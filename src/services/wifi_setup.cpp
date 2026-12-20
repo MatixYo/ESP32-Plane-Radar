@@ -1,17 +1,23 @@
 #include "services/wifi_setup.h"
 
-#include <WiFi.h>
+#include "platform.h"
+
 #include <WiFiManager.h>
 
 #include <cstdio>
 #include <cstring>
 
 #include <Preferences.h>
-#include <esp_system.h>
+#if !defined(ESP8266)
 #include <esp_wifi.h>
+#endif
 
 #ifdef WM_MDNS
+#if defined(ESP8266)
+#include <ESP8266mDNS.h>
+#else
 #include <ESPmDNS.h>
+#endif
 #endif
 
 #include "config.h"
@@ -19,7 +25,21 @@
 #include "ui/radar_range.h"
 #include "ui/status_screens.h"
 
+#if PLANE_RADAR_HAS_RTOS
 portMUX_TYPE s_boot_mux = portMUX_INITIALIZER_UNLOCKED;
+#define BOOT_LOCK_ISR() portENTER_CRITICAL_ISR(&s_boot_mux)
+#define BOOT_UNLOCK_ISR() portEXIT_CRITICAL_ISR(&s_boot_mux)
+#define BOOT_LOCK() portENTER_CRITICAL(&s_boot_mux)
+#define BOOT_UNLOCK() portEXIT_CRITICAL(&s_boot_mux)
+#else
+// Single core: the ISR can't be interrupted by the loop, so it needs no lock;
+// the loop masks interrupts around its read-modify-write.
+#define BOOT_LOCK_ISR()
+#define BOOT_UNLOCK_ISR()
+#define BOOT_LOCK() noInterrupts()
+#define BOOT_UNLOCK() interrupts()
+#endif
+
 volatile bool s_boot_tap_pending = false;
 volatile bool s_boot_is_down = false;
 volatile unsigned long s_boot_down_ms = 0;
@@ -29,7 +49,7 @@ bool s_boot_interrupt_attached = false;
 void IRAM_ATTR onBootButtonIsr() {
   const bool down = digitalRead(config::kBootPin) == LOW;
   const unsigned long now = millis();
-  portENTER_CRITICAL_ISR(&s_boot_mux);
+  BOOT_LOCK_ISR();
   if (down) {
     s_boot_is_down = true;
     s_boot_down_ms = now;
@@ -40,10 +60,13 @@ void IRAM_ATTR onBootButtonIsr() {
     }
     s_boot_is_down = false;
   }
-  portEXIT_CRITICAL_ISR(&s_boot_mux);
+  BOOT_UNLOCK_ISR();
 }
 
 void initBootButton() {
+  if (!config::kHasButton) {
+    return;
+  }
   pinMode(config::kBootPin, INPUT_PULLUP);
   if (s_boot_interrupt_attached) {
     return;
@@ -85,6 +108,11 @@ char s_runways_checkbox_attrs[32] = "type=\"checkbox\"";
 WiFiManagerParameter s_param_runways("show_runways", "Show airport runways", "T", 2,
                                      s_runways_checkbox_attrs, WFM_LABEL_AFTER);
 
+constexpr int kRangeParamLen = 4;
+WiFiManagerParameter s_param_range("range_km", "Range ring (km: 5, 10, 15, 25)", "10",
+                                   kRangeParamLen,
+                                   " type=\"number\" min=\"5\" max=\"25\" step=\"5\"");
+
 void refreshPortalParamValues() {
   char lat_buf[kCoordParamLen + 1];
   char lon_buf[kCoordParamLen + 1];
@@ -98,6 +126,9 @@ void refreshPortalParamValues() {
   snprintf(s_runways_checkbox_attrs, sizeof(s_runways_checkbox_attrs),
            "type=\"checkbox\"%s", ui::radar::showRunways() ? " checked" : "");
   s_param_runways.setValue("T", 2);
+  char range_buf[kRangeParamLen + 1];
+  snprintf(range_buf, sizeof(range_buf), "%.0f", ui::radar::rangeCurrent().ring3_km);
+  s_param_range.setValue(range_buf, kRangeParamLen);
 }
 
 void onPortalParamsSaved() {
@@ -107,6 +138,7 @@ void onPortalParamsSaved() {
   }
   ui::radar::saveMilesFromPortal(s_param_miles.getValue());
   ui::radar::saveRunwaysFromPortal(s_param_runways.getValue());
+  ui::radar::saveRangeFromPortal(s_param_range.getValue());
 
   refreshPortalParamValues();
 }
@@ -117,6 +149,7 @@ void attachPortalParams(WiFiManager& wm) {
   wm.addParameter(&s_param_lon);
   wm.addParameter(&s_param_miles);
   wm.addParameter(&s_param_runways);
+  wm.addParameter(&s_param_range);
   wm.setSaveParamsCallback(onPortalParamsSaved);
 }
 
@@ -158,7 +191,22 @@ bool consumeForceConfigPortal() {
   return true;
 }
 
-bool storedWifiCredentials() {
+/**
+ * Read the station credentials the Wi-Fi stack has saved in flash.
+ * The SSID field is a fixed 32 bytes: a maximum-length SSID has no room for a
+ * trailing NUL, so copy into larger buffers and terminate explicitly.
+ */
+bool readSavedCredentials(String* ssid, String* pass) {
+  char ssid_buf[33] = {};
+  char pass_buf[65] = {};
+#if defined(ESP8266)
+  struct station_config conf = {};
+  if (!wifi_station_get_config_default(&conf)) {
+    return false;
+  }
+  memcpy(ssid_buf, conf.ssid, sizeof(conf.ssid));
+  memcpy(pass_buf, conf.password, sizeof(conf.password));
+#else
   wifi_mode_t mode = WIFI_MODE_NULL;
   if (esp_wifi_get_mode(&mode) != ESP_OK || mode == WIFI_MODE_NULL) {
     WiFi.mode(WIFI_STA);
@@ -169,7 +217,30 @@ bool storedWifiCredentials() {
   if (esp_wifi_get_config(WIFI_IF_STA, &conf) != ESP_OK) {
     return false;
   }
-  return conf.sta.ssid[0] != '\0';
+  memcpy(ssid_buf, conf.sta.ssid, sizeof(conf.sta.ssid));
+  memcpy(pass_buf, conf.sta.password, sizeof(conf.sta.password));
+#endif
+  ssid_buf[sizeof(ssid_buf) - 1] = '\0';
+  pass_buf[sizeof(pass_buf) - 1] = '\0';
+  if (ssid_buf[0] == '\0') {
+    return false;
+  }
+  if (ssid != nullptr) {
+    *ssid = ssid_buf;
+  }
+  if (pass != nullptr) {
+    *pass = pass_buf;
+  }
+  return true;
+}
+
+bool storedWifiCredentials() { return readSavedCredentials(nullptr, nullptr); }
+
+/** The C3 Super Mini's antenna misbehaves at full power; the ESP8266 is fine. */
+void applyTxPower() {
+#if !defined(ESP8266)
+  WiFi.setTxPower(WIFI_POWER_8_5dBm);
+#endif
 }
 
 void eraseWifiCredentials() {
@@ -182,7 +253,11 @@ void eraseWifiCredentials() {
   WiFi.persistent(true);
   s_wm.resetSettings();
   s_wm.erase();
+#if defined(ESP8266)
+  WiFi.disconnect(true);  // with persistent(true) this also clears the saved AP
+#else
   WiFi.disconnect(true, true);
+#endif
   WiFi.persistent(false);
 
   WiFi.mode(WIFI_OFF);
@@ -198,7 +273,7 @@ void resetWifiCredentials() {
 }
 
 void onConfigPortalApStarted(WiFiManager*) {
-  WiFi.setTxPower(WIFI_POWER_8_5dBm);
+  applyTxPower();
   statusScreenPortal();
 #ifdef WM_MDNS
   if (MDNS.begin(config::kPortalHostname)) {
@@ -261,9 +336,13 @@ void stopLanWebPortal() {
 }
 
 void prepareSta() {
-  WiFi.setTxPower(WIFI_POWER_8_5dBm);
+  applyTxPower();
   WiFi.mode(WIFI_STA);
+#if defined(ESP8266)
+  WiFi.setSleepMode(WIFI_NONE_SLEEP);
+#else
   WiFi.setSleep(WIFI_PS_NONE);
+#endif
   WiFi.setAutoReconnect(true);
 }
 
@@ -319,36 +398,43 @@ bool tryConnectWithUi(const String& ssid, const String& pass, bool show_ui) {
 }
 
 bool connectSavedNetwork(bool show_ui) {
-  wifi_mode_t mode = WIFI_MODE_NULL;
-  if (esp_wifi_get_mode(&mode) != ESP_OK || mode == WIFI_MODE_NULL) {
-    WiFi.mode(WIFI_STA);
-    delay(50);
-  }
-
-  wifi_config_t conf = {};
-  if (esp_wifi_get_config(WIFI_IF_STA, &conf) != ESP_OK) {
+  String ssid;
+  String pass;
+  if (!readSavedCredentials(&ssid, &pass)) {
     return false;
   }
-
-  if (conf.sta.ssid[0] == '\0') {
-    return false;
-  }
-
-  // ESP-IDF stores the SSID in a fixed 32-byte field. A maximum-length
-  // SSID has no room for a trailing NUL, so copy it to a larger buffer
-  // and explicitly terminate it before constructing an Arduino String.
-  char ssid_buf[sizeof(conf.sta.ssid) + 1] = {};
-  memcpy(ssid_buf, conf.sta.ssid, sizeof(conf.sta.ssid));
-  ssid_buf[sizeof(conf.sta.ssid)] = '\0';
-
-  char pass_buf[sizeof(conf.sta.password) + 1] = {};
-  memcpy(pass_buf, conf.sta.password, sizeof(conf.sta.password));
-  pass_buf[sizeof(conf.sta.password)] = '\0';
-
-  const String ssid(ssid_buf);
-  const String pass(pass_buf);
-
   return tryConnectWithUi(ssid, pass, show_ui);
+}
+
+const char* stationStatusText(int status) {
+  switch (status) {
+    case WL_NO_SSID_AVAIL:
+      return "Network not found";
+    case WL_CONNECT_FAILED:
+      return "Connect failed";
+#if defined(ESP8266)
+    case WL_WRONG_PASSWORD:
+      return "Wrong password";
+#endif
+    case WL_CONNECTION_LOST:
+      return "Connection lost";
+    case WL_DISCONNECTED:
+      return "Not connected";
+    case WL_IDLE_STATUS:
+      return "Idle";
+    case WL_CONNECTED:
+      return "Connected";
+    default:
+      return "Status";
+  }
+}
+
+void showStationStatus(int status) {
+  char line[48];
+  snprintf(line, sizeof(line), "%s (%d)  heap %uk", stationStatusText(status),
+           status, static_cast<unsigned>(ESP.getFreeHeap() / 1024));
+  Serial.printf("Portal: station %s\n", line);
+  statusScreenPortalNote(line);
 }
 
 bool openConfigPortal() {
@@ -359,10 +445,19 @@ bool openConfigPortal() {
   statusScreenPortal();
   s_wm.setConfigPortalBlocking(false);
   s_wm.startConfigPortal(config::kPortalApName);
+  int shown_status = -1;
   while (s_wm.getConfigPortalActive()) {
     bootButtonPollLongPress();
     if (s_wm.process()) {
       return true;
+    }
+    // process() blocks while it tries submitted credentials; afterwards the
+    // station status says why it failed. Show it -- there's no serial port on
+    // some boards (SmallTV) to read the log from.
+    const int status = static_cast<int>(WiFi.status());
+    if (status != shown_status) {
+      shown_status = status;
+      showStationStatus(status);
     }
     delay(10);
   }
@@ -385,30 +480,30 @@ bool wifiShowsSetupScreenOnBoot() {
 }
 
 bool wifiBootButtonPressed() {
-  return digitalRead(config::kBootPin) == LOW;
+  return config::kHasButton && digitalRead(config::kBootPin) == LOW;
 }
 
 void bootButtonInit() { initBootButton(); }
 
 bool bootButtonConsumeTap() {
-  portENTER_CRITICAL(&s_boot_mux);
+  BOOT_LOCK();
   const bool tap = s_boot_tap_pending;
   if (tap) {
     s_boot_tap_pending = false;
   }
-  portEXIT_CRITICAL(&s_boot_mux);
+  BOOT_UNLOCK();
   return tap;
 }
 
 void bootButtonPollLongPress() {
   if (wifiBootButtonPressed()) {
-    portENTER_CRITICAL(&s_boot_mux);
+    BOOT_LOCK();
     if (!s_boot_is_down) {
       s_boot_is_down = true;
       s_boot_down_ms = millis();
     }
     const unsigned long down_ms = s_boot_down_ms;
-    portEXIT_CRITICAL(&s_boot_mux);
+    BOOT_UNLOCK();
 
     if (!s_long_press_handled &&
         millis() - down_ms >= config::kBootResetHoldMs) {
@@ -417,9 +512,9 @@ void bootButtonPollLongPress() {
       wifiResetCredentialsAndReboot();
     }
   } else {
-    portENTER_CRITICAL(&s_boot_mux);
+    BOOT_LOCK();
     s_boot_is_down = false;
-    portEXIT_CRITICAL(&s_boot_mux);
+    BOOT_UNLOCK();
     s_long_press_handled = false;
   }
 }
@@ -428,7 +523,7 @@ void wifiResetCredentialsAndReboot() {
   resetWifiCredentials();
   statusScreenWifiReset();
   delay(800);
-  esp_restart();
+  ESP.restart();
 }
 
 bool wifiReconnect() {
@@ -453,6 +548,12 @@ void wifiLoop() {
 }
 
 bool wifiSetupConnect() {
+#if defined(ESP8266)
+  // The ESP8266 core defaults to persistent(true), where every WiFi.mode() /
+  // WiFi.disconnect() rewrites -- and disconnect() erases -- the saved network.
+  // WiFiManager turns it on just around saving new credentials.
+  WiFi.persistent(false);
+#endif
   initBootButton();
   ensureWifiManager();
 

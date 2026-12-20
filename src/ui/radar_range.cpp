@@ -5,6 +5,7 @@
 #include <Preferences.h>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 namespace ui::radar {
@@ -97,6 +98,28 @@ void saveMilesFromPortal(const char* checkbox_value) {
   s_use_miles = portalCheckboxChecked(checkbox_value);
   saveUseMiles();
   Serial.printf("Distance units: %s\n", s_use_miles ? "miles" : "km");
+}
+
+void saveRangeFromPortal(const char* ring3_km_value) {
+  if (ring3_km_value == nullptr || ring3_km_value[0] == '\0') {
+    return;
+  }
+  const float want_km = strtof(ring3_km_value, nullptr);
+  if (!(want_km > 0.0f)) {
+    return;
+  }
+  uint8_t best = 0;
+  for (uint8_t i = 1; i < kRangePresetCount; ++i) {
+    if (fabsf(kRangePresets[i].ring3_km - want_km) <
+        fabsf(kRangePresets[best].ring3_km - want_km)) {
+      best = i;
+    }
+  }
+  if (best != s_range_index) {
+    s_range_index = best;
+    saveRangeIndex();
+  }
+  Serial.printf("Range: %.0f km ring\n", kRangePresets[best].ring3_km);
 }
 
 void saveRunwaysFromPortal(const char* checkbox_value) {
