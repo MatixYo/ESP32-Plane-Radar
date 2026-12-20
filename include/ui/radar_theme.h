@@ -31,10 +31,13 @@ constexpr float kGridStrokeHalfWidth = 1.0f;
 
 constexpr int kCenterDotRadius = 2;
 
-/** Filled aircraft symbol (nose triangle). */
+/** Airplane icon, in px from its centre along the heading (nose ahead). */
 constexpr int kAircraftNoseLenPx = 8;
-constexpr int kAircraftTailLenPx = 3;
-constexpr int kAircraftTailHalfPx = 4;
+constexpr int kAircraftTailLenPx = 7;
+constexpr float kAircraftWingHalfSpanPx = 7.5f;
+constexpr float kAircraftTailplaneHalfSpanPx = 3.5f;
+/** Clearance around the icon centre for tags and the ring inset (px). */
+constexpr int kAircraftSymbolExtentPx = 12;
 /** Track vector: ground distance covered in this many seconds at current gs. */
 constexpr float kAircraftTrackHorizonSec = 60.0f;
 /** Minimum visible vector when gs > 0 (px). */
@@ -53,8 +56,7 @@ constexpr int kRunwayLabelGapPx = 3;
 /** Gap from triangle edge to tag block (px). */
 constexpr int kAircraftLabelGapPx = 1;
 /** Keep symbol centroid inside outer ring by at least this inset (px). */
-constexpr int kAircraftInsideRingInsetPx =
-    kAircraftNoseLenPx + kAircraftTailHalfPx + 1;
+constexpr int kAircraftInsideRingInsetPx = kAircraftSymbolExtentPx + 1;
 
 /** Beyond-ring traffic: bearing cues on screen rim (correct direction, fixed radius). */
 constexpr int kBeyondRingDotRadiusPx = 4;
