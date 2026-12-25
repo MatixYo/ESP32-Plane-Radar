@@ -8,8 +8,9 @@ Firmware for an **ESP32-C3 Super Mini** and a **1.28″ round GC9A01** display (
 
 ## What it does
 
-1. **Wi‑Fi setup** (if needed) — captive portal on AP **`PlaneRadar-Setup`**
-2. **Radar** — live aircraft from [adsb.fi](https://opendata.adsb.fi/) on a sonar-style grid
+1. **Splash screen** — greets you by name (“Hello, …”). On Wi‑Fi it shows the device’s IP address for 5 s; without Wi‑Fi it stays up and shows the setup AP’s name, password and IP address
+2. **Wi‑Fi setup** (if needed) — captive portal on AP **`PlaneRadar-Setup`**
+3. **Radar** — live aircraft from [adsb.fi](https://opendata.adsb.fi/) on a sonar-style grid
 
 After Wi‑Fi is saved, the device reconnects automatically; the radar runs in the main loop with periodic ADS-B updates (~5 s).
 
@@ -17,8 +18,8 @@ After Wi‑Fi is saved, the device reconnects automatically; the radar runs in t
 
 | Action | Effect |
 |--------|--------|
-| **Short tap** | Cycle range preset (5 → 10 → 15 → 25 km); saved to flash |
-| **Hold 3 s** | Clear Wi‑Fi, location, and units; reboot into setup portal |
+| **Short tap** | Cycle range preset (5 → 10 → 15 → 25 km); saved to flash. The new range pops up briefly. On the splash screen: skip to the radar |
+| **Hold 3 s** | Clear Wi‑Fi, name, location, and units; reboot into setup portal |
 
 During setup you can also hold BOOT at power-on to force a credential reset (same as the long press).
 
@@ -26,14 +27,14 @@ During setup you can also hold BOOT at power-on to force a credential reset (sam
 
 **First-time setup** (no saved Wi‑Fi):
 
-1. Connect to **`PlaneRadar-Setup`**
-2. Open **`http://plane-radar.local`** (preferred) or **`http://192.168.4.1`** — both are shown on the yellow setup screen; captive portal may open automatically
+1. Connect to **`PlaneRadar-Setup`** with the password shown on the splash screen (random per device, kept across resets; also in the serial log)
+2. Open **`http://192.168.4.1`** (shown on the splash screen) or **`http://plane-radar.local`**; captive portal may open automatically
 3. Set home Wi‑Fi, then save
 
 **Reconfigure anytime** (after the device is on your network):
 
-1. Open **`http://plane-radar.local`** or **`http://<device-ip>`** (e.g. from your router or serial log at boot)
-2. Change Wi‑Fi, location, units, or runway overlay; save
+1. Open **`http://plane-radar.local`** or **`http://<device-ip>`** (shown on the splash screen at boot)
+2. Change Wi‑Fi, name, location, units, or runway overlay; save
 
 The same portal runs on the setup AP and on the device’s LAN IP while connected to Wi‑Fi. mDNS hostname is `plane-radar` → **plane-radar.local** (`kPortalHostname` in `config.h`). Some clients resolve `.local` slowly; use the IP if needed.
 
@@ -41,11 +42,15 @@ The same portal runs on the setup AP and on the device’s LAN IP while connecte
 
 | Field | Purpose |
 |-------|---------|
+| **Your name** | Splash screen greeting; up to 20 characters, no accents (the display font is ASCII only). Empty = “Hello!” |
 | **Latitude / Longitude** | Radar center and ADS-B query position (defaults in `config.h` until set) |
+| **Find location** | Fills in latitude / longitude from a ZIP / postal code or city search, or a tap on a map; press Save afterwards |
 | **Display distances in miles** | Ring scale label in **mi** instead of **km** (e.g. `6mi` vs `10km`) |
 | **Show airport runways** | Major-airport runway overlay on the radar (off to hide) |
 
-After a reset, the device reboots and shows the setup screen immediately (no “Connecting” loop on stale credentials).
+The location finder uses [Open-Meteo](https://open-meteo.com/en/docs/geocoding-api) (search; free for non-commercial use) and [OpenStreetMap](https://www.openstreetmap.org/copyright) tiles; neither needs an API key. It runs in your browser, so it needs internet access: use it from the device’s LAN address after Wi‑Fi setup, not from the setup AP. A ZIP code gives the city center; tap the map to refine it. Source: `data/location_picker.js`.
+
+After a reset, the device reboots and shows the setup splash (no “Connecting” loop on stale credentials).
 
 ## Radar display
 
@@ -95,7 +100,9 @@ Edit **`include/config.h`** for hardware and behavior:
 
 | Area | Keys / notes |
 |------|----------------|
-| Portal | `kPortalApName`, `kPortalIp`, `kPortalHostname` / `kPortalHostUrl` (mDNS; needs `-DWM_MDNS` in `platformio.ini`) |
+| Portal | `kPortalApName`, `kPortalApPasswordLen`, `kPortalIp`, `kPortalHostname` / `kPortalHostUrl` (mDNS; needs `-DWM_MDNS` in `platformio.ini`) |
+| Splash | `kSplashHoldMs`, `kDefaultUserName` |
+| Range pop-up | `kRangeToastMs` |
 | Wi‑Fi timing | connect attempts, reconnect grace, portal timeout (`0` = no timeout) |
 | BOOT | `kBootPin`, `kBootResetHoldMs`, `kBootTapMinMs` |
 | Display SPI | pins, `kDisplayInvert`, `kDisplayRgbOrder`, `kDisplaySpiWriteHz` |
@@ -124,8 +131,10 @@ include/
   services/
     wifi_setup.h
     radar_location.h
+    user_name.h
     adsb_client.h
 data/
+  location_picker.js       — settings page location search / map
   ui_font.vlw              — embedded smooth UI font (Noto Sans Bold)
 scripts/
   build_large_airports.py

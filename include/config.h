@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 
 #include <driver/gpio.h>
@@ -9,6 +10,8 @@ namespace config {
 // --- Wi-Fi portal ---
 constexpr char kPortalApName[] = "PlaneRadar-Setup";
 constexpr char kPortalIp[] = "192.168.4.1";
+/** Length of the random per-device AP password (WPA2 needs 8-63). */
+constexpr size_t kPortalApPasswordLen = 8;
 /** mDNS host (no ".local" suffix); browser: http://plane-radar.local */
 constexpr char kPortalHostname[] = "plane-radar";
 constexpr char kPortalHostUrl[] = "plane-radar.local";
@@ -22,6 +25,16 @@ constexpr unsigned long kWifiConnectingFrameMs = 50;
 constexpr unsigned long kWifiDownGraceMs = 4000;
 /** Minimum interval between background reconnect tries. */
 constexpr unsigned long kWifiReconnectIntervalMs = 15000;
+
+// --- Splash screen ---
+/** How long the connected splash (greeting + IP) stays up before the radar. */
+constexpr unsigned long kSplashHoldMs = 5000;
+/** Greeted name until one is set in the portal; empty = plain "Hello!". */
+constexpr char kDefaultUserName[] = "";
+constexpr size_t kUserNameMaxLen = 20;
+
+/** How long the new range stays on screen after a BOOT tap. */
+constexpr unsigned long kRangeToastMs = 1500;
 
 // --- BOOT button (ESP32-C3 Super Mini, active LOW) ---
 constexpr gpio_num_t kBootPin = GPIO_NUM_9;
