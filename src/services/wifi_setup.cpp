@@ -16,8 +16,14 @@
 
 #include "config.h"
 #include "services/radar_location.h"
+#include "services/user_name.h"
 #include "ui/radar_range.h"
 #include "ui/status_screens.h"
+
+extern "C" {
+extern const char _binary_data_location_picker_js_start[] asm(
+    "_binary_data_location_picker_js_start");
+}
 
 portMUX_TYPE s_boot_mux = portMUX_INITIALIZER_UNLOCKED;
 volatile bool s_boot_tap_pending = false;
@@ -58,15 +64,27 @@ namespace {
 /** Separate from planeradar prefs (rangeInit) to avoid NVS handle conflicts. */
 constexpr char kWifiPrefsNamespace[] = "wifi";
 constexpr char kPrefsForcePortalKey[] = "portal";
+constexpr char kPrefsApPasswordKey[] = "apPass";
 
 bool s_force_config_portal = false;
 WiFiManager s_wm;
 bool s_wm_configured = false;
+char s_ap_password[config::kPortalApPasswordLen + 1] = "";
 
 void ensureWifiManager();
 void startLanWebPortal();
 void stopLanWebPortal();
 bool wifiLinkUp();
+
+/** Holds the HTML-escaped name: up to 6 bytes ("&#123;") per character. */
+constexpr int kNameParamLen = static_cast<int>(config::kUserNameMaxLen) * 6;
+// The browser enforces the length and character set; user_name::save() repeats both.
+static_assert(config::kUserNameMaxLen == 20, "update kNameInputAttrs");
+constexpr char kNameInputAttrs[] =
+    " pattern='[\\x20-\\x7E]{0,20}' title='Up to 20 characters, no accents'";
+
+WiFiManagerParameter s_param_name("user_name", "Your name (splash screen greeting)",
+                                  "", kNameParamLen, kNameInputAttrs);
 
 constexpr int kCoordParamLen = 20;
 constexpr char kCoordInputAttrs[] =
@@ -77,6 +95,11 @@ WiFiManagerParameter s_param_lat("radar_lat", "Latitude (deg)", "0",
 WiFiManagerParameter s_param_lon("radar_lon", "Longitude (deg)", "0",
                                 kCoordParamLen, kCoordInputAttrs);
 
+/** Location search / map; the script fills in the two coordinate fields above. */
+constexpr char kLocationScriptPath[] = "/location.js";
+WiFiManagerParameter s_param_location_picker(
+    "<div id='loc'></div><script defer src='/location.js'></script>");
+
 char s_miles_checkbox_attrs[32] = "type=\"checkbox\"";
 WiFiManagerParameter s_param_miles("use_miles", "Display distances in miles", "T", 2,
                                    s_miles_checkbox_attrs, WFM_LABEL_AFTER);
@@ -85,7 +108,25 @@ char s_runways_checkbox_attrs[32] = "type=\"checkbox\"";
 WiFiManagerParameter s_param_runways("show_runways", "Show airport runways", "T", 2,
                                      s_runways_checkbox_attrs, WFM_LABEL_AFTER);
 
+/** WiFiManager pastes values into value='...' unescaped and then expands {tokens}. */
+void escapeHtmlValue(const char* text, char* out, size_t out_len) {
+  size_t n = 0;
+  out[0] = '\0';
+  for (const char* p = text; *p != '\0'; ++p) {
+    const bool special = strchr("&<>'\"{}", *p) != nullptr;
+    const int written = snprintf(out + n, out_len - n, special ? "&#%d;" : "%c", *p);
+    if (written < 0 || n + static_cast<size_t>(written) >= out_len) {
+      out[n] = '\0';
+      return;
+    }
+    n += static_cast<size_t>(written);
+  }
+}
+
 void refreshPortalParamValues() {
+  char name_buf[kNameParamLen + 1];
+  escapeHtmlValue(services::user_name::get(), name_buf, sizeof(name_buf));
+  s_param_name.setValue(name_buf, kNameParamLen);
   char lat_buf[kCoordParamLen + 1];
   char lon_buf[kCoordParamLen + 1];
   snprintf(lat_buf, sizeof(lat_buf), "%.6f", services::location::lat());
@@ -100,7 +141,13 @@ void refreshPortalParamValues() {
   s_param_runways.setValue("T", 2);
 }
 
+void showPortalSplash() {
+  statusScreenSplashPortal(config::kPortalApName, s_ap_password,
+                           WiFi.softAPIP().toString().c_str());
+}
+
 void onPortalParamsSaved() {
+  services::user_name::save(s_param_name.getValue());
   if (!services::location::saveFromStrings(s_param_lat.getValue(),
                                            s_param_lon.getValue())) {
     Serial.println("Invalid lat/lon in portal — keeping previous location");
@@ -109,12 +156,19 @@ void onPortalParamsSaved() {
   ui::radar::saveRunwaysFromPortal(s_param_runways.getValue());
 
   refreshPortalParamValues();
+
+  // Still on the setup AP: greet with the new name.
+  if (s_wm.getConfigPortalActive()) {
+    showPortalSplash();
+  }
 }
 
 void attachPortalParams(WiFiManager& wm) {
   refreshPortalParamValues();
+  wm.addParameter(&s_param_name);
   wm.addParameter(&s_param_lat);
   wm.addParameter(&s_param_lon);
+  wm.addParameter(&s_param_location_picker);
   wm.addParameter(&s_param_miles);
   wm.addParameter(&s_param_runways);
   wm.setSaveParamsCallback(onPortalParamsSaved);
@@ -128,6 +182,36 @@ void markForceConfigPortal() {
   }
   prefs.putBool(kPrefsForcePortalKey, true);
   prefs.end();
+}
+
+/** Loads the AP password, creating a random one on first use. It survives a
+ *  credential reset, so phones that remember the setup AP keep working. */
+void ensureApPassword() {
+  if (s_ap_password[0] != '\0') {
+    return;
+  }
+  Preferences prefs;
+  const bool prefs_open = prefs.begin(kWifiPrefsNamespace, false);
+  if (prefs_open && prefs.isKey(kPrefsApPasswordKey)) {
+    const String saved = prefs.getString(kPrefsApPasswordKey);
+    if (saved.length() == config::kPortalApPasswordLen) {
+      strcpy(s_ap_password, saved.c_str());
+      prefs.end();
+      return;
+    }
+  }
+
+  // No 0/o, 1/i/l: the password is typed off a small screen.
+  constexpr char kAlphabet[] = "23456789abcdefghjkmnpqrstuvwxyz";
+  WiFi.mode(WIFI_STA);  // esp_random() is only a true RNG while the radio is on
+  for (size_t i = 0; i < config::kPortalApPasswordLen; ++i) {
+    s_ap_password[i] = kAlphabet[esp_random() % (sizeof(kAlphabet) - 1)];
+  }
+  s_ap_password[config::kPortalApPasswordLen] = '\0';
+  if (prefs_open) {
+    prefs.putString(kPrefsApPasswordKey, s_ap_password);
+    prefs.end();
+  }
 }
 
 bool consumeForceConfigPortal() {
@@ -193,13 +277,15 @@ void resetWifiCredentials() {
   markForceConfigPortal();
   eraseWifiCredentials();
   services::location::clear();
+  services::user_name::clear();
   ui::radar::unitsReset();
-  Serial.println("WiFi credentials, location, and units cleared");
+  Serial.println("WiFi credentials, name, location, and units cleared");
 }
 
 void onConfigPortalApStarted(WiFiManager*) {
   WiFi.setTxPower(WIFI_POWER_8_5dBm);
-  statusScreenPortal();
+  showPortalSplash();
+  Serial.printf("Setup AP: %s  password %s\n", config::kPortalApName, s_ap_password);
 #ifdef WM_MDNS
   if (MDNS.begin(config::kPortalHostname)) {
     MDNS.addService("http", "tcp", 80);
@@ -227,6 +313,13 @@ void ensureWifiManager() {
                            IPAddress(255, 255, 255, 0));
   s_wm.setHostname(config::kPortalHostname);
   s_wm.setAPCallback(onConfigPortalApStarted);
+  // Runs each time WiFiManager creates its web server (setup AP and LAN).
+  s_wm.setWebServerCallback([]() {
+    s_wm.server->on(kLocationScriptPath, []() {
+      s_wm.server->send_P(200, "application/javascript",
+                          _binary_data_location_picker_js_start);
+    });
+  });
   attachPortalParams(s_wm);
   s_wm_configured = true;
 }
@@ -289,15 +382,13 @@ bool waitForLinkWithUi(const char* ssid_for_ui, unsigned long attempt_ms) {
   return wifiLinkUp();
 }
 
-bool tryConnectWithUi(const String& ssid, const String& pass, bool show_ui) {
+bool tryConnectWithUi(const String& ssid, const String& pass, bool splash) {
   if (wifiLinkUp()) {
     return true;
   }
 
   const char* ui_ssid = ssid.length() > 0 ? ssid.c_str() : "network";
-  if (show_ui) {
-    statusScreenConnectingBegin(ui_ssid);
-  }
+  statusScreenConnectingBegin(ui_ssid, splash);
 
   for (uint8_t attempt = 1; attempt <= config::kWifiConnectAttempts; ++attempt) {
     if (attempt > 1) {
@@ -318,7 +409,8 @@ bool tryConnectWithUi(const String& ssid, const String& pass, bool show_ui) {
   return false;
 }
 
-bool connectSavedNetwork(bool show_ui) {
+/** splash = greet above the connect animation (boot only). */
+bool connectSavedNetwork(bool splash) {
   wifi_mode_t mode = WIFI_MODE_NULL;
   if (esp_wifi_get_mode(&mode) != ESP_OK || mode == WIFI_MODE_NULL) {
     WiFi.mode(WIFI_STA);
@@ -348,41 +440,33 @@ bool connectSavedNetwork(bool show_ui) {
   const String ssid(ssid_buf);
   const String pass(pass_buf);
 
-  return tryConnectWithUi(ssid, pass, show_ui);
+  return tryConnectWithUi(ssid, pass, splash);
 }
 
 bool openConfigPortal() {
   stopLanWebPortal();
-  WiFi.disconnect(true);
-  WiFi.mode(WIFI_OFF);
-  delay(50);
-  statusScreenPortal();
+  ensureApPassword();
   s_wm.setConfigPortalBlocking(false);
-  s_wm.startConfigPortal(config::kPortalApName);
-  while (s_wm.getConfigPortalActive()) {
-    bootButtonPollLongPress();
-    if (s_wm.process()) {
-      return true;
+  do {
+    WiFi.disconnect(true);
+    WiFi.mode(WIFI_OFF);
+    delay(50);
+    // The splash is drawn by onConfigPortalApStarted, once the AP is up.
+    s_wm.startConfigPortal(config::kPortalApName, s_ap_password);
+    while (s_wm.getConfigPortalActive()) {
+      bootButtonPollLongPress();
+      if (s_wm.process()) {
+        return true;
+      }
+      delay(10);
     }
-    delay(10);
-  }
+    // "Exit" in the portal closes the AP. Without a network to fall back to that
+    // would strand the device, so bring the AP back.
+  } while (!wifiLinkUp() && !storedWifiCredentials());
   return wifiLinkUp();
 }
 
 }  // namespace
-
-bool wifiShowsSetupScreenOnBoot() {
-  if (s_force_config_portal) {
-    return true;
-  }
-  Preferences prefs;
-  if (!prefs.begin(kWifiPrefsNamespace, true)) {
-    return false;
-  }
-  const bool pending = prefs.getBool(kPrefsForcePortalKey, false);
-  prefs.end();
-  return pending;
-}
 
 bool wifiBootButtonPressed() {
   return digitalRead(config::kBootPin) == LOW;
@@ -434,7 +518,7 @@ void wifiResetCredentialsAndReboot() {
 bool wifiReconnect() {
   initBootButton();
   Serial.println("WiFi reconnecting...");
-  return connectSavedNetwork(true);
+  return connectSavedNetwork(false);
 }
 
 void wifiLoop() {

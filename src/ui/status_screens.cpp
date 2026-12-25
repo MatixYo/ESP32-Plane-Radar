@@ -3,6 +3,7 @@
 #include <lgfx/v1/lgfx_fonts.hpp>
 
 #include <cmath>
+#include <cstdlib>
 #include <cstdio>
 #include <cstddef>
 #include <cstring>
@@ -10,6 +11,7 @@
 #include "config.h"
 #include "hardware/display.h"
 #include "hardware/display_font.h"
+#include "services/user_name.h"
 
 namespace {
 
@@ -35,13 +37,13 @@ constexpr int kConnectingTextMaxWidthPx = 220;
 float s_spinner_angle_deg = -90.0f;
 SpinnerDot s_spinner_dots[kSpinnerDotCount];
 bool s_connecting_text_drawn = false;
+bool s_connecting_splash = false;
 
 constexpr auto& kGfxTitle = fonts::FreeSans18pt7b;
 constexpr auto& kGfxBody = fonts::FreeSans12pt7b;
 constexpr auto& kGfxDetail = fonts::Font2;
 constexpr auto& kPortalGfxTitle = fonts::FreeSansBold18pt7b;
 constexpr auto& kPortalGfxBody = fonts::FreeSansBold12pt7b;
-constexpr auto& kPortalGfxEmphasis = fonts::FreeSansBold18pt7b;
 constexpr auto& kConnectingGfxDetail = fonts::FreeSans9pt7b;
 
 struct TextLine {
@@ -96,6 +98,67 @@ void drawTextBlock(uint16_t bg, uint16_t fg, const TextLine* lines, size_t count
   }
 }
 
+// --- Splash ---
+
+/** Text stays inside this radius: clear of the bezel and the spinner dots. */
+constexpr int kSplashTextRadius = 106;
+/** R/B-symmetric colors, so they look the same on RGB and BGR panels. */
+constexpr uint16_t kSplashFg = config::kTextOnBlack;
+constexpr uint16_t kSplashLabel = 0xAD55;   // light gray
+constexpr uint16_t kSplashAccent = 0x5FEB;  // light green
+
+struct SplashLine {
+  const char* text;
+  int y;           // vertical center
+  float vlw_size;  // upper limit; shrunk when the line would not fit
+  const lgfx::GFXfont* gfx_font;
+  uint16_t color;
+};
+
+/** Width of the round text area across a line of height h centered at y. */
+int splashWidthAt(int y, int h) {
+  const int edge = std::abs(y - kCenterY) + h / 2;
+  if (edge >= kSplashTextRadius) {
+    return 0;
+  }
+  return static_cast<int>(
+      2.0f * std::sqrt(static_cast<float>(kSplashTextRadius * kSplashTextRadius -
+                                          edge * edge)));
+}
+
+void drawSplashLine(const SplashLine& line) {
+  float size = 1.0f;
+  if (displayFontIsSmooth()) {
+    size = line.vlw_size;
+    displayFontSetSmoothSize(tft, size);
+  } else {
+    displayFontSetBitmap(tft, line.gfx_font);
+  }
+  const int width = tft.textWidth(line.text);
+  const int max_width = splashWidthAt(line.y, tft.fontHeight());
+  if (width > max_width) {
+    tft.setTextSize(size * static_cast<float>(max_width) / static_cast<float>(width));
+  }
+  tft.setTextColor(line.color, config::kColorBlack);
+  tft.drawString(line.text, kCenterX, line.y);
+}
+
+void drawSplash(const SplashLine* lines, size_t count) {
+  tft.fillScreen(config::kColorBlack);
+  tft.setTextDatum(textdatum_t::middle_center);
+
+  const char* name = services::user_name::get();
+  if (name[0] != '\0') {
+    drawSplashLine({"Hello,", 37, 1.2f, &kGfxBody, kSplashFg});
+    drawSplashLine({name, 66, 1.9f, &kPortalGfxTitle, kSplashFg});
+  } else {
+    drawSplashLine({"Hello!", 56, 1.9f, &kPortalGfxTitle, kSplashFg});
+  }
+  for (size_t i = 0; i < count; ++i) {
+    drawSplashLine(lines[i]);
+  }
+}
+
 constexpr float kConnectingDetailVlw = 0.92f;
 
 void applyConnectingDetailStyle() {
@@ -127,6 +190,16 @@ void fitSsidLine() {
 }
 
 void drawConnectingText() {
+  if (s_connecting_splash) {
+    const SplashLine lines[] = {
+        {"Connecting to", 124, 0.95f, &kConnectingGfxDetail, kSplashLabel},
+        {s_ssid_line, 148, 1.15f, &kConnectingGfxDetail, kSplashAccent},
+    };
+    drawSplash(lines, sizeof(lines) / sizeof(lines[0]));
+    s_connecting_text_drawn = true;
+    return;
+  }
+
   tft.fillScreen(config::kColorBlack);
 
   tft.setTextDatum(textdatum_t::middle_center);
@@ -180,7 +253,8 @@ void drawSpinnerDots() {
 
 }  // namespace
 
-void statusScreenConnectingBegin(const char* ssid) {
+void statusScreenConnectingBegin(const char* ssid, bool splash) {
+  s_connecting_splash = splash;
   const char* name = (ssid != nullptr && ssid[0] != '\0') ? ssid : "network";
   strncpy(s_connecting_ssid, name, sizeof(s_connecting_ssid) - 1);
   s_connecting_ssid[sizeof(s_connecting_ssid) - 1] = '\0';
@@ -206,17 +280,36 @@ void statusScreenConnectingTick() {
   drawSpinnerDots();
 }
 
-void statusScreenPortal() {
-  const TextLine lines[] = {
-      {"Wi-Fi setup", 1.15f, &kPortalGfxTitle},
-      {"1. Join network:", 1.05f, &kPortalGfxBody},
-      {config::kPortalApName, 1.12f, &kPortalGfxEmphasis},
-      {"2. Open in browser:", 1.05f, &kPortalGfxBody},
-      {config::kPortalHostUrl, 1.12f, &kPortalGfxEmphasis},
-      {"or 192.168.4.1", 1.0f, &kPortalGfxBody},
+void statusScreenSplashStarting() {
+  const SplashLine lines[] = {
+      {"Starting...", 136, 0.95f, &kConnectingGfxDetail, kSplashLabel},
   };
-  drawTextBlock(config::kColorYellow, config::kTextOnYellow, lines,
-                sizeof(lines) / sizeof(lines[0]));
+  drawSplash(lines, sizeof(lines) / sizeof(lines[0]));
+}
+
+void statusScreenSplashConnected(const char* ip) {
+  const SplashLine lines[] = {
+      {"Settings page", 118, 0.95f, &kConnectingGfxDetail, kSplashLabel},
+      {ip, 143, 1.45f, &kPortalGfxBody, kSplashAccent},
+#ifdef WM_MDNS
+      {"or", 168, 0.95f, &kConnectingGfxDetail, kSplashLabel},
+      {config::kPortalHostUrl, 188, 1.0f, &kConnectingGfxDetail, kSplashFg},
+#endif
+  };
+  drawSplash(lines, sizeof(lines) / sizeof(lines[0]));
+}
+
+void statusScreenSplashPortal(const char* ap_ssid, const char* ap_password,
+                              const char* ip) {
+  const SplashLine lines[] = {
+      {"Join Wi-Fi", 98, 0.9f, &kConnectingGfxDetail, kSplashLabel},
+      {ap_ssid, 117, 1.2f, &kPortalGfxBody, kSplashAccent},
+      {"Password", 139, 0.9f, &kConnectingGfxDetail, kSplashLabel},
+      {ap_password, 158, 1.2f, &kPortalGfxBody, kSplashAccent},
+      {"Then open", 180, 0.9f, &kConnectingGfxDetail, kSplashLabel},
+      {ip, 199, 1.2f, &kPortalGfxBody, kSplashAccent},
+  };
+  drawSplash(lines, sizeof(lines) / sizeof(lines[0]));
 }
 
 void statusScreenConnectFailed() {

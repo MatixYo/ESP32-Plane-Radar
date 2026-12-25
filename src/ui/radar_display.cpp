@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 
 #include "config.h"
@@ -53,6 +54,9 @@ int s_scale_label_h = 0;
 lgfx::LovyanGFX* s_draw = &tft;
 LGFX_Sprite s_frame(&tft);
 bool s_frame_ready = false;
+
+bool s_range_toast_active = false;
+unsigned long s_range_toast_started_ms = 0;
 
 class DrawScope {
  public:
@@ -692,6 +696,41 @@ void drawStaticGrid(Gfx& gfx) {
   gfx.setTextDatum(textdatum_t::top_left);
 }
 
+/** Pill with the new range, below the center so the center dot stays visible. */
+void drawRangeToast() {
+  if (!s_range_toast_active) {
+    return;
+  }
+  if (millis() - s_range_toast_started_ms >= config::kRangeToastMs) {
+    s_range_toast_active = false;
+    return;
+  }
+
+  char range_label[12];
+  radar::formatCurrentRing3Label(range_label, sizeof(range_label));
+  char text[24];
+  snprintf(text, sizeof(text), "Range %s", range_label);
+
+  if (displayFontIsSmooth()) {
+    displayFontSetSmoothSize(*s_draw, 1.4f);
+  } else {
+    displayFontSetBitmap(*s_draw, &fonts::FreeSansBold12pt7b);
+  }
+  constexpr int kCenterY = 164;
+  constexpr int kPadX = 14;
+  constexpr int kPadY = 7;
+  const int w = s_draw->textWidth(text) + kPadX * 2;
+  const int h = s_draw->fontHeight() + kPadY * 2;
+  const int left = radar::kCenterX - w / 2;
+  const int top = kCenterY - h / 2;
+
+  s_draw->fillRoundRect(left, top, w, h, h / 2, radar::kColorBackground);
+  s_draw->drawRoundRect(left, top, w, h, h / 2, radar::kColorLabel);
+  s_draw->setTextDatum(textdatum_t::middle_center);
+  s_draw->setTextColor(radar::kColorLabel, radar::kColorBackground);
+  s_draw->drawString(text, radar::kCenterX, kCenterY);
+}
+
 bool ensureFrameSprite() {
   if (s_frame_ready) {
     return true;
@@ -713,6 +752,7 @@ void renderFrame() {
   {
     const DrawScope scope(s_frame);
     drawAircraft();
+    drawRangeToast();
   }
   s_frame.pushSprite(0, 0);
   tft.setTextDatum(textdatum_t::top_left);
@@ -733,7 +773,13 @@ void radarDisplayDraw() {
   const DrawScope scope(tft);
   drawStaticGrid(tft);
   drawAircraft();
+  drawRangeToast();
   tft.setTextDatum(textdatum_t::top_left);
+}
+
+void radarDisplayShowRangeToast() {
+  s_range_toast_active = true;
+  s_range_toast_started_ms = millis();
 }
 
 void radarDisplayRefreshAircraft() {
